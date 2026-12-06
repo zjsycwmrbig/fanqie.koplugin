@@ -376,12 +376,73 @@ end
 --- 这是「文档已就绪」的统一挂载点：插件自己打开章节（showReaderUI）和
 --- 用户从「最近阅读 / 文件管理器」直接打开章节 html 都会经过这里。
 --- ⚠️ 返回 nil（不消费事件）：别把 ReaderReady 从别的模块手里截走。
+--- 应用段评长按阈值（仅阅读番茄章节时生效，离开时还原）
+function FanQiePlugin:_applyHoldThreshold()
+    if not self:isCurrentDocFanqie() then return end
+    local gd = Device and Device.input and Device.input.gesture_detector
+    if not gd then return end
+    local ok_t, time = pcall(require, "ui/time")
+    if not ok_t or not time or not time.ms then return end
+    if _state.hold_interval_backup == nil then
+        _state.hold_interval_backup = gd.ges_hold_interval
+    end
+    local ms = self.settings and self.settings.get_comment_hold_ms
+        and self.settings:get_comment_hold_ms() or 300
+    gd.ges_hold_interval = time.ms(ms)
+end
+
+function FanQiePlugin:_restoreHoldThreshold()
+    local gd = Device and Device.input and Device.input.gesture_detector
+    if not gd or _state.hold_interval_backup == nil then return end
+    gd.ges_hold_interval = _state.hold_interval_backup
+    _state.hold_interval_backup = nil
+end
+
+--- 打开 Suwayomi 风格统一主页（底部 TabBar：书架 / 书城 / 下载 / 设置）
+function FanQiePlugin:openHome(tab, opts)
+    opts = opts or {}
+    if not self.patches_ok then
+        Patches.install()
+        self.patches_ok = Patches.verifyPatched()
+    end
+    if self.home and self.home.alive then
+        UIManager:close(self.home)
+        self.home = nil
+    end
+    local Home = require("fanqie.home")
+    self.home = Home:new{
+        plugin = self,
+        selected_tab = tab or "shelf",
+        reader_book = opts.reader_book,
+    }
+    UIManager:show(self.home)
+end
+
 function FanQiePlugin:onReaderReady()
     -- 新文档已就绪 ⇒ 「正在切章」结束（见 showReaderUI 里的标志说明）
     _state.chapter_switch_pending = false
-    local ok, err = pcall(function() self:_muteEndDocumentAction() end)
-    if not ok and Log and Log.error then
-        Log.error("mute end_document_action failed:", tostring(err))
+    if self:isCurrentDocFanqie() then
+        local ok, err = pcall(function() self:_muteEndDocumentAction() end)
+        if not ok and Log and Log.error then
+            Log.error("mute end_document_action failed:", tostring(err))
+        end
+        pcall(function() self:_applyHoldThreshold() end)
+        -- 冷启动续读时自动恢复当前章节段评索引，确保长按标签立即可用
+        pcall(function()
+            local cur_reviews = _state.getCurrentParaReviews()
+            if not cur_reviews or #cur_reviews == 0 then
+                local book = self:getCurrentBook()
+                local item_id = self:_currentDocChapterItemId()
+                if book and book.book_id and item_id then
+                    local loaded = Content.load_para_reviews_index(self.settings, book.book_id, item_id)
+                    if loaded and #loaded > 0 then
+                        _state.setCurrentParaReviews(loaded)
+                    end
+                end
+            end
+        end)
+    else
+        pcall(function() self:_restoreHoldThreshold() end)
     end
     -- 阅读统计按「整本书」合并：番茄每章一个 .html，KOReader 默认会把每章当成
     -- 一本书；这里在 statistics 实例上换成按 book_id 的固定身份（界面标题不变）。
@@ -561,10 +622,6 @@ function FanQiePlugin:safeCallback(label, callback)
 end
 
 function FanQiePlugin:addToMainMenu(menu_items)
-    -- 🔴 这里**不能**再卡 `_state.current_book`：它不持久化，重启后从
-    --    「最近阅读 / 文件管理器」直接打开章节续读时是 nil，而
-    --    `isCurrentDocFanqie()`（看路径里有没有 /fanqie/）仍然为真 ——
-    --    多卡一个条件会让整个阅读端菜单（含「加入/移出书架」）凭空消失。
     if self.ui.document and self:isCurrentDocFanqie() then
         menu_items.fanqie = {
             text = _("番茄小说"),
@@ -572,54 +629,43 @@ function FanQiePlugin:addToMainMenu(menu_items)
             sub_item_table_func = function()
                 return {
                     {
-                        text = _("书架"),
-                        callback = self:safeCallback(_("书架"), function()
-                            self:showBookshelf()
+                        text = _("打开番茄主页"),
+                        callback = self:safeCallback(_("番茄主页"), function()
+                            self:openHome("shelf")
                         end),
                     },
                     {
-                        text = _("书城"),
-                        callback = self:safeCallback(_("书城"), function()
-                            self:showStore()
+                        text = _("目录"),
+                        callback = self:safeCallback(_("目录"), function()
+                            self.ui:handleEvent(Event:new("ShowFanQieToc"))
                         end),
                     },
                     {
-                        -- 阅读界面里「我在读的是什么」的入口（v2.17.0）。
-                        -- 判据与「加入/移出书架」「目录」同源：优先内存里的
-                        -- _state.current_book，没有就从文档路径反推 + 本地书架缓存补全
-                        -- （重启续读场景），全程零网络。详见 showCurrentBookInfo。
+                        text = _("本章段评"),
+                        callback = self:safeCallback(_("本章段评"), function()
+                            self:showParaReviewList()
+                        end),
+                    },
+                    {
                         text = _("书籍信息"),
                         callback = self:safeCallback(_("书籍信息"), function()
                             self:showCurrentBookInfo()
                         end),
                     },
                     {
-                        text = _("目录"),
-                        callback = self:safeCallback(_("目录"), function()
-                            -- onShowFanQieToc 需要 current_book + 章节表（都在内存里）；
-                            -- 重启续读时两者皆无，事件发出去没人接 ⇒ 显式提示比静默好。
-                            if not (_state.current_book and _state.current_chapters) then
-                                self:showInfo(_("请先从书架或书城打开这本书"))
-                                return
-                            end
-                            self.ui:handleEvent(Event:new("ShowFanQieToc"))
-                        end),
-                    },
-                    {
                         text = _("下载"),
                         callback = self:safeCallback(_("下载"), function()
-                            local book = _state.current_book
+                            local book = _state.current_book or self:getCurrentBook()
                             if not book then self:showInfo(_("无书籍信息")); return end
                             local chapters = _state.current_chapters
                             if not chapters or #chapters == 0 then
-                                -- 子进程获取目录，UI 线程保持响应
                                 self:showBusy(_("正在获取目录..."))
                                 local client = self.client
                                 local book_id = book.book_id
                                 Async.run(function()
                                     local b = { book_id = book_id }
                                     return Content.fetch_catalog(client, b)
-                                end, function(ok_cat, result, err)
+                                end, function(ok_cat, result)
                                     self:closeBusy()
                                     if not ok_cat or type(result) ~= "table" or #result == 0 then
                                         self:showInfo(_("获取目录失败"))
@@ -638,18 +684,6 @@ function FanQiePlugin:addToMainMenu(menu_items)
                         end),
                     },
                     {
-                        -- 阅读界面直接管理当前这本书的书架状态（v2.12.0）。
-                        -- 🔴 文案按**实际书架状态**给（v2.16.0）。以前一律写
-                        --    「加入/移出书架」，等于把两个方向摆在一起让用户自己猜 ——
-                        --    在架的书该显示「移出书架」、不在架的该显示「加入书架」。
-                        --    判据是 `_state` 的书架快照（纯内存 O(1)，见 state.lua），
-                        --    在 `text_func` 里**同步**求值：koreader 的
-                        --    `Menu.getMenuText` 每次 `updateItems` 都会调用它
-                        --    ⇒ 菜单一打开，方向就是对的。
-                        -- 未知（冷启动且本地没有书架缓存）时乐观显示「加入书架」：
-                        --    加入是可逆的，而「移出书架」是破坏性动作 —— 宁可猜前者。
-                        --    （点击后 `toggleCurrentBookShelf` 仍会先 shelf_check 复核，
-                        --      所以即便猜错也不会做错事，只是文案多一次翻转。）
                         text_func = function()
                             if self:isCurrentBookOnShelf() == true then
                                 return _("移出书架")
@@ -661,50 +695,28 @@ function FanQiePlugin:addToMainMenu(menu_items)
                         end),
                     },
                     {
-                        text = _("设置"),
-                        sub_item_table_func = function()
-                            return self:getSettingsMenuItems()
-                        end,
-                    },
-                    {
-                        text = _("缓存管理"),
-                        sub_item_table_func = function()
-                            return self:getCacheMenuItems()
-                        end,
-                    },
-                    {
-                        text = _("在线更新"),
-                        sub_item_table_func = function()
-                            return self:getUpdateMenuItems()
-                        end,
-                    },
-                    {
                         text = _("重新获取本章节"),
                         callback = self:safeCallback(_("重新获取本章节"), function()
                             self:reloadCurrentChapter()
                         end),
                     },
                     {
-                        text = _("关于"),
-                        callback = self:safeCallback(_("关于"), function()
-                            -- cover_cell 构建标记：同主菜单「关于」（见 getMainMenuItems）
-                            local ok_cc, CCm = pcall(require, "fanqie.cover_cell")
-                            local build_note = (ok_cc and CCm and CCm.BUILD)
-                                and T(_("（cover_cell 构建 %1）"), CCm.BUILD) or ""
-                            self:showInfo(T(Info and Info.about_template or _("番茄小说插件 v%1"), self.version, self.settings:get_download_dir())
-                                .. build_note)
+                        text = _("番茄设置"),
+                        callback = self:safeCallback(_("番茄设置"), function()
+                            self:openHome("settings")
                         end),
                     },
                 }
             end,
         }
     else
+        -- 与起点 / Suwayomi / 微信读书保持一致：工具栏一键直达统一主页
         menu_items.fanqie = {
             text = _("番茄小说"),
             sorting_hint = "tools",
-            sub_item_table_func = function()
-                return self:getMainMenuItems()
-            end,
+            callback = self:safeCallback(_("番茄小说"), function()
+                self:openHome("shelf")
+            end),
         }
     end
 end
@@ -718,7 +730,17 @@ end
 -- 显示段评列表对话框
 function FanQiePlugin:showParaReviewList()
     local reviews = _state.getCurrentParaReviews()
-    if #reviews == 0 then
+    if (not reviews or #reviews == 0) then
+        local book = self:getCurrentBook()
+        local item_id = self:_currentDocChapterItemId()
+        if book and book.book_id and item_id then
+            reviews = Content.load_para_reviews_index(self.settings, book.book_id, item_id)
+            if reviews and #reviews > 0 then
+                _state.setCurrentParaReviews(reviews)
+            end
+        end
+    end
+    if not reviews or #reviews == 0 then
         self:showInfo(_("当前章节暂无段评数据"))
         return
     end
@@ -748,191 +770,258 @@ function FanQiePlugin:showParaReviewList()
     UIManager:show(menu)
 end
 
--- 显示单段段评详情（从API获取评论数据，每页 PARA_REVIEW_PAGE_SIZE 条 + cursor 分页）
--- 段评统一走官方 App commentapi 协议（ident 格式 fqapp://book_id/item_id/para_index，
--- 由 client.lua official_get_content 注入气泡时生成）。
--- opts.page：段评列表页码（缺省 1）。
--- 翻页说明：commentapi 的 cursor 只能前向翻页，已取回的页缓存在
--- self._para_pages[ident]（父进程），回翻零请求；缺页时在子进程内用
--- cursor 链顺序补拉（每页一次请求），取回后在父进程回调里合并缓存。
--- ⚠️ 缓存合并必须在父进程回调里做：子进程内的 table 改动不会传回。
-local PARA_REVIEW_PAGE_SIZE = 10
+-- 轻量级非阻塞左下角提示（段评请求失败/加载更多等场景使用）
+local active_comment_toast = nil
+local comment_toast_timer = nil
+
+local function hideCommentToast()
+    if comment_toast_timer then
+        UIManager:unschedule(comment_toast_timer)
+        comment_toast_timer = nil
+    end
+    if active_comment_toast then
+        local d = active_comment_toast.dimen
+        UIManager:close(active_comment_toast, "ui", d)
+        active_comment_toast = nil
+    end
+end
+
+local function showCommentToast(text, auto_hide_s)
+    hideCommentToast()
+    local Blitbuffer = require("ffi/blitbuffer")
+    local Font = require("ui/font")
+    local FrameContainer = require("ui/widget/container/framecontainer")
+    local Geom = require("ui/geometry")
+    local TextWidget = require("ui/widget/textwidget")
+    local UIKit = require("fanqie.ui_kit")
+    local s = UIKit.scale
+    local lbl = TextWidget:new{
+        text = tostring(text or ""),
+        face = Font:getFace("smallinfofont", 15),
+        max_width = math.floor(Screen:getWidth() * 0.65),
+    }
+    local frame = FrameContainer:new{
+        padding_left = s(12), padding_right = s(12),
+        padding_top = s(7), padding_bottom = s(7),
+        margin = 0, bordersize = s(1),
+        color = Blitbuffer.COLOR_BLACK, background = Blitbuffer.COLOR_WHITE,
+        lbl,
+    }
+    local sz = frame:getSize()
+    local x = s(14)
+    local y = Screen:getHeight() - sz.h - s(14)
+    local box = WidgetContainer:new{ dimen = Geom:new{ x = x, y = y, w = sz.w, h = sz.h }, frame }
+    active_comment_toast = box
+    UIManager:show(box, "ui", box.dimen, x, y)
+    if auto_hide_s and auto_hide_s > 0 then
+        comment_toast_timer = function() comment_toast_timer = nil; hideCommentToast() end
+        UIManager:scheduleIn(auto_hide_s, comment_toast_timer)
+    end
+end
+
+local PARA_REVIEW_PAGE_SIZE = 20
+
+function FanQiePlugin:_openParaSideSheet(index, bubble_count, entry)
+    if not CommentView then return end
+    if self._para_viewer then
+        pcall(function() self._para_viewer:dismiss() end)
+        self._para_viewer = nil
+    end
+    local self_ref = self
+    self._para_viewer = CommentView:new{
+        title = _("段评"),
+        comments = entry.comments or {},
+        total = math.max(tonumber(entry.total) or 0, tonumber(bubble_count) or 0, #(entry.comments or {})),
+        has_more = entry.has_more == true and tostring(entry.cursor or "") ~= "",
+        side = self.settings:get_comment_side(),
+        width_pct = self.settings:get_comment_width(),
+        font_size = self.settings:get_comment_font_size(),
+        on_refresh = function()
+            self_ref:showParaReviewDetail(index, { force_refresh = true })
+        end,
+        on_load_more = function(viewer)
+            self_ref:_loadMoreParaReview(index, viewer)
+        end,
+        on_close = function()
+            self_ref._para_viewer = nil
+        end,
+    }
+    self._para_viewer:show()
+end
+
+function FanQiePlugin:_loadMoreParaReview(index, viewer)
+    local reviews = _state.getCurrentParaReviews()
+    local pr = reviews and reviews[index]
+    if not pr or not pr.ident then return end
+    local ident = pr.ident
+    self._para_cache = self._para_cache or {}
+    local entry = self._para_cache[ident]
+    if not entry or not entry.has_more or tostring(entry.cursor or "") == "" then return end
+    if entry._loading_more then return end
+    entry._loading_more = true
+
+    local book = self:getCurrentBook()
+    local book_id = book and book.book_id or nil
+    local item_id = self:_currentDocChapterItemId()
+    local bubble_count = tonumber(pr.count) or 0
+    local cursor = entry.cursor
+    local self_ref = self
+    showCommentToast(_("正在加载更多段评…"), 3)
+
+    if Async and Async.run then
+        Async.run(function()
+            local c = Client:new(self_ref.settings)
+            local pg, ferr = c:official_get_para_review(ident, {
+                count = PARA_REVIEW_PAGE_SIZE,
+                cursor = cursor,
+            })
+            if not pg then error(ferr or "加载更多失败", 0) end
+            return pg
+        end, function(ok, pg, err)
+            entry._loading_more = false
+            hideCommentToast()
+            if not ok or type(pg) ~= "table" then
+                showCommentToast(_("加载更多失败: ") .. tostring(err or pg), 2.5)
+                return
+            end
+            local seen = {}
+            for _i, cm in ipairs(entry.comments or {}) do
+                if cm.comment_id then seen[tostring(cm.comment_id)] = true end
+            end
+            for _i, cm in ipairs(pg.comments or {}) do
+                local cid = cm.comment_id and tostring(cm.comment_id) or nil
+                if not cid or not seen[cid] then
+                    if cid then seen[cid] = true end
+                    entry.comments[#entry.comments + 1] = cm
+                end
+            end
+            entry.cursor = tostring(pg.cursor or "")
+            entry.has_more = pg.has_more == true and entry.cursor ~= "" and entry.cursor ~= cursor
+            entry.total = math.max(tonumber(entry.total) or 0, tonumber(pg.total) or 0, #entry.comments)
+            if book_id and item_id then
+                Content.save_para_comment_cache(self_ref.settings, book_id, item_id, index, entry)
+            end
+            if viewer and self_ref._para_viewer == viewer then
+                viewer:updateData(entry.comments, math.max(entry.total, bubble_count), entry.has_more)
+            end
+        end, { poll_interval = 0.125, timeout = 45, tag = "para_more" })
+    else
+        entry._loading_more = false
+    end
+end
 
 function FanQiePlugin:showParaReviewDetail(index, opts)
     opts = opts or {}
-    local page = math.max(1, math.floor(tonumber(opts.page) or 1))
-    local reviews = _state.getCurrentParaReviews()
-    local pr = reviews[index]
-    if not pr or not pr.ident then
-        self:showInfo(_("段评数据无效"))
-        return
-    end
+    local force_refresh = opts.force_refresh == true
+    local book = self:getCurrentBook()
+    local book_id = book and book.book_id or nil
+    local item_id = self:_currentDocChapterItemId()
+    local html_path = self.ui and self.ui.document and self.ui.document.file or nil
 
-    -- 段评图片每小时最多自动清一次（comment_images/ 只增不减；过期图在
-    -- view_image_entries / showCommentImage 里已被「当没有」处理，这里只回收磁盘）。
-    if CoverCache then
-        pcall(CoverCache.maybe_auto_prune_comment_images, self.settings, { self:_comment_image_dir() })
+    local reviews = _state.getCurrentParaReviews()
+    if (not reviews or #reviews == 0) and book_id and item_id then
+        reviews = Content.load_para_reviews_index(self.settings, book_id, item_id)
+        if reviews and #reviews > 0 then
+            _state.setCurrentParaReviews(reviews)
+        end
+    end
+    local pr = reviews and reviews[index]
+    if not pr or not pr.ident then
+        showCommentToast(_("该段暂无可用段评索引"), 2)
+        return
     end
 
     local self_ref = self
     local ident = pr.ident
-    local review_index = index
-    local total_reviews = #reviews
-    -- 气泡上显示的服务端统计条数：列表请求失败/为空时用它兜底提示，
-    -- 避免把「请求失败」显示成「共 0 条评论」（对齐 kindle-forge 前端的
-    -- `if (!total) total = list.length || count` 回退）。
     local bubble_count = tonumber(pr.count) or 0
+    self._para_cache = self._para_cache or {}
+    self._para_inflight = self._para_inflight or {}
 
-    -- 每个 ident 一份页缓存：pages[q]=该页评论列表、infos[q]=分页信息、cursors[q]=进第 q 页用的 cursor
-    self._para_pages = self._para_pages or {}
-    local cache = self._para_pages[ident]
-    if not cache then
-        cache = { pages = {}, infos = {}, cursors = { [1] = "" } }
-        self._para_pages[ident] = cache
+    local cached = self._para_cache[ident]
+    if not cached and book_id and item_id then
+        cached = Content.load_para_comment_cache(self.settings, book_id, item_id, index)
+        if cached then self._para_cache[ident] = cached end
     end
 
-    -- 翻页链已断（服务端末页）时收缩目标页到最近可达页
-    local p = page - 1
-    while p >= 1 and not cache.pages[p] do
-        p = p - 1
-    end
-    if p >= 1 and cache.cursors[p + 1] == nil then
-        page = p
-    end
-
-    -- 已取回的页直接渲染（回翻零网络请求）
-    if cache.pages[page] then
-        self_ref:_displayParaReviewDetail(review_index, total_reviews, true, {
-            comments = cache.pages[page],
-            info = cache.infos[page] or {},
-            __page = page,
-            __bubble_count = bubble_count,
-            __ident = ident,
-        }, nil)
+    -- 已缓存且非强制刷新：立即打开侧栏，零网络等待
+    if cached and not force_refresh then
+        if html_path then
+            Content.update_comment_tag_state(html_path, index, bubble_count, "cached")
+        end
+        self:_openParaSideSheet(index, bubble_count, cached)
         return
     end
 
-    -- 子进程从最近的已缓存页 (p+1) 顺序补拉到目标页
-    local start_page = p + 1
-    local cursors_snapshot = {}
-    for k, v in pairs(cache.cursors) do
-        cursors_snapshot[k] = v
+    if self._para_inflight[ident] then return end
+    self._para_inflight[ident] = true
+
+    local function reloadDoc(cb)
+        local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
+        if ok_r and ReaderUI and ReaderUI.instance and ReaderUI.instance.reloadDocument then
+            ReaderUI.instance:reloadDocument(nil, true, cb)
+        elseif cb then
+            cb()
+        end
     end
 
-    local function walk_pages(c)
-        local fetched = {}
-        local q = start_page
-        while q <= page do
-            -- official_get_para_review 失败时返回 nil+err（对齐 kindle-forge：
-            -- 「签名不合规 → 200 空响应」「code≠0」都算失败，绝不能降级成空页）
-            local pg, ferr = c:official_get_para_review(ident, {
+    local function finishFetch(ok, pg, err)
+        self_ref._para_inflight[ident] = nil
+        if _state.isChapterNavigating() then return end
+        if not ok or type(pg) ~= "table" then
+            if html_path then
+                Content.update_comment_tag_state(html_path, index, bubble_count, cached and "cached" or "idle")
+            end
+            reloadDoc(function()
+                showCommentToast(_("段评获取失败: ") .. tostring(err or pg), 2.5)
+            end)
+            return
+        end
+        local entry = {
+            comments = pg.comments or {},
+            total = math.max(tonumber(pg.total) or 0, #(pg.comments or {}), bubble_count),
+            has_more = pg.has_more == true and tostring(pg.cursor or "") ~= "",
+            cursor = tostring(pg.cursor or ""),
+        }
+        self_ref._para_cache[ident] = entry
+        if book_id and item_id then
+            Content.save_para_comment_cache(self_ref.settings, book_id, item_id, index, entry)
+        end
+        if html_path then
+            Content.update_comment_tag_state(html_path, index, bubble_count, "cached")
+        end
+        reloadDoc(function()
+            self_ref:_openParaSideSheet(index, bubble_count, entry)
+        end)
+    end
+
+    local function startRequest()
+        if Async and Async.run then
+            Async.run(function()
+                local c = Client:new(self_ref.settings)
+                local pg, ferr = c:official_get_para_review(ident, {
+                    count = PARA_REVIEW_PAGE_SIZE,
+                    cursor = "",
+                })
+                if not pg then error(ferr or "段评列表获取失败", 0) end
+                return pg
+            end, function(ok, pg, err)
+                finishFetch(ok, pg, err)
+            end, { poll_interval = 0.125, timeout = 45, tag = "para_review" })
+        else
+            local c = self_ref.client or Client:new(self_ref.settings)
+            local ok_c, pg, ferr = pcall(c.official_get_para_review, c, ident, {
                 count = PARA_REVIEW_PAGE_SIZE,
-                cursor = cursors_snapshot[q] or "",
+                cursor = "",
             })
-            if not pg then
-                return nil, ferr or "段评列表获取失败"
-            end
-            fetched[q] = pg
-            if pg.has_more and tostring(pg.cursor or "") ~= "" then
-                cursors_snapshot[q + 1] = pg.cursor
-            else
-                break -- 服务端末页，停止补拉
-            end
-            q = q + 1
+            finishFetch(ok_c and pg ~= nil, pg, ferr or pg)
         end
-        return fetched
     end
 
-    -- 将段评获取（阻塞 HTTP）移到子进程，UI 线程仅轮询，不阻塞用户操作。
-    self:showBusy(_("正在获取段评..."))
-    if Async and Async.run then
-        Async.run(function()
-            local c = Client:new(self_ref.settings)
-            if Log then
-                Log.info("[段评] showParaReviewDetail(异步): idx=" .. tostring(review_index)
-                    .. " page=" .. tostring(page) .. "/" .. tostring(start_page)
-                    .. " ident=" .. tostring(ident):sub(1, 80))
-            end
-            local ok, fetched, ferr = pcall(walk_pages, c)
-            if not ok then error(fetched or "段评获取失败", 0) end
-            if not fetched then error(ferr or "段评获取失败", 0) end
-            return fetched
-        end, function(ok, fetched, err)
-            if not ok then
-                self_ref:_displayParaReviewDetail(review_index, total_reviews, false, nil, err)
-                return
-            end
-            -- 合并子进程取回的页到父进程缓存。
-            -- ⚠️ 只缓存请求成功的页：早期版本失败时把空表也写进缓存，
-            -- 于是第一次失败之后每次点击都命中空缓存、永远显示「共 0 条」。
-            for q, pg in pairs(fetched) do
-                cache.pages[q] = pg.comments or {}
-                cache.infos[q] = {
-                    cursor = pg.cursor,
-                    has_more = pg.has_more,
-                    total = pg.total,
-                }
-                if pg.has_more and tostring(pg.cursor or "") ~= "" then
-                    cache.cursors[q + 1] = pg.cursor
-                end
-            end
-            -- 实际显示页：目标页取到则显示，否则回退到取到的最深页
-            local display_page = page
-            while display_page > 1 and not cache.pages[display_page] do
-                display_page = display_page - 1
-            end
-            if not cache.pages[display_page] then
-                self_ref:_displayParaReviewDetail(review_index, total_reviews, false, nil,
-                    "段评列表返回为空")
-                return
-            end
-            self_ref:_displayParaReviewDetail(review_index, total_reviews, true, {
-                comments = cache.pages[display_page],
-                info = cache.infos[display_page] or {},
-                __page = display_page,
-                __bubble_count = bubble_count,
-                __ident = ident,
-            }, nil)
-        end, { poll_interval = 0.125, timeout = 60 })
+    -- 先将行内标签切换为「请求中…」（黑色虚框），静默重载页面后再异步请求（无弹窗遮挡）
+    if html_path and Content.update_comment_tag_state(html_path, index, bubble_count, "loading") then
+        reloadDoc(startRequest)
     else
-        -- 降级：Async 模块未加载（极端情况），同步执行
-        local c = self_ref.client or Client:new(self_ref.settings)
-        local ok, fetched, ferr = pcall(walk_pages, c)
-        if not ok then
-            self_ref:_displayParaReviewDetail(review_index, total_reviews, false, nil, fetched)
-            return
-        end
-        if not fetched then
-            self_ref:_displayParaReviewDetail(review_index, total_reviews, false, nil, ferr)
-            return
-        end
-        for q, pg in pairs(fetched) do
-            cache.pages[q] = pg.comments or {}
-            cache.infos[q] = {
-                cursor = pg.cursor,
-                has_more = pg.has_more,
-                total = pg.total,
-            }
-            if pg.has_more and tostring(pg.cursor or "") ~= "" then
-                cache.cursors[q + 1] = pg.cursor
-            end
-        end
-        local display_page = page
-        while display_page > 1 and not cache.pages[display_page] do
-            display_page = display_page - 1
-        end
-        if not cache.pages[display_page] then
-            self_ref:_displayParaReviewDetail(review_index, total_reviews, false, nil,
-                "段评列表返回为空")
-            return
-        end
-        self_ref:_displayParaReviewDetail(review_index, total_reviews, true, {
-            comments = cache.pages[display_page],
-            info = cache.infos[display_page] or {},
-            __page = display_page,
-            __bubble_count = bubble_count,
-            __ident = ident,
-        }, nil)
+        startRequest()
     end
 end
 
@@ -4240,7 +4329,7 @@ function FanQiePlugin:navigateToChapter(book, chapters, chapter_index, opts)
     -- 段评「整段可点」（v2.16.24）：段落正文也包成锚接
     -- （点段落任意位置即可打开该段评论），设置里可关。
     if self.settings and self.settings.getParaTapWhole then
-        fetch_opts.para_tap_whole = self.settings:getParaTapWhole() ~= false
+        fetch_opts.para_tap_whole = self.settings:getParaTapWhole() == true
     end
 
     local item_id = tostring(chapter.itemId)
@@ -4263,6 +4352,7 @@ function FanQiePlugin:navigateToChapter(book, chapters, chapter_index, opts)
     end
 
     if existing_path and H.file_exists(existing_path) then
+        pcall(Content.upgrade_chapter_file, existing_path, fetch_opts.para_tap_whole == true, review_enabled)
         _state.current_chapter_index = chapter_index
         _state.pre_download_triggered = false
         -- 加载段评数据到全局状态
@@ -4511,7 +4601,7 @@ function FanQiePlugin:preDownloadChapters(book, chapters, current_index)
     -- 段评「整段可点」（v2.16.24）：段落正文也包成锚接
     -- （点段落任意位置即可打开该段评论），设置里可关。
     if self.settings and self.settings.getParaTapWhole then
-        fetch_opts.para_tap_whole = self.settings:getParaTapWhole() ~= false
+        fetch_opts.para_tap_whole = self.settings:getParaTapWhole() == true
     end
 
     local cached_chapters = getCachedChapters(self, book)
@@ -4830,7 +4920,7 @@ function FanQiePlugin:onFanQiePrevChapter()
     -- 段评「整段可点」（v2.16.24）：段落正文也包成锚接
     -- （点段落任意位置即可打开该段评论），设置里可关。
     if self.settings and self.settings.getParaTapWhole then
-        fetch_opts.para_tap_whole = self.settings:getParaTapWhole() ~= false
+        fetch_opts.para_tap_whole = self.settings:getParaTapWhole() == true
     end
 
     -- 下载完成后的跳章逻辑（缓存命中与异步下载共用）
@@ -4950,7 +5040,7 @@ function FanQiePlugin:onEndOfBook()
     -- 段评「整段可点」（v2.16.24）：段落正文也包成锚接
     -- （点段落任意位置即可打开该段评论），设置里可关。
     if self.settings and self.settings.getParaTapWhole then
-        fetch_opts.para_tap_whole = self.settings:getParaTapWhole() ~= false
+        fetch_opts.para_tap_whole = self.settings:getParaTapWhole() == true
     end
 
     -- 下载完成后的跳章逻辑（缓存命中与异步下载共用）
@@ -5163,6 +5253,7 @@ function FanQiePlugin:onCloseDocument()
     if not ok_restore and Log and Log.error then
         Log.error("restore end_document_action failed:", tostring(err_restore))
     end
+    pcall(function() self:_restoreHoldThreshold() end)
     if not self:isCurrentDocFanqie() then
         return
     end
@@ -5211,6 +5302,17 @@ end
 --    刷新回调会一直挂在 UIManager._refresh_func_stack 里，
 --    直到下一次 forceRePaint（翻页 / 切章 / showBusy）才被消费。
 function FanQiePlugin:onClose()
+    hideCommentToast()
+    if self._para_viewer then
+        local v = self._para_viewer
+        self._para_viewer = nil
+        pcall(function() v:dismiss() end)
+    end
+    if self.home and self.home.alive then
+        local h = self.home
+        self.home = nil
+        pcall(function() h:closeSelf() end)
+    end
     if _state.active_menu then
         local menu = _state.active_menu
         _state.active_menu = nil
@@ -5254,27 +5356,26 @@ function FanQiePlugin:onExit()
 end
 
 function FanQiePlugin:onShowFanQieToc()
-    if not (_state.current_book and _state.current_chapters) then
+    if not self:isCurrentDocFanqie() then
         return false
     end
-    if not self:isCurrentDocFanqie() then
+    local book = _state.current_book or self:getCurrentBook()
+    if not (book and book.book_id) then
         return false
     end
     if not self.patches_ok then
         Patches.install()
-        self.patches_ok = true
+        self.patches_ok = Patches.verifyPatched()
     end
 
     self:syncCurrentProgress()
-    -- Reuse showChapterListing so the reader-side TOC also gets the
-    -- persistent catalog cache and the refresh button.
-    self:showChapterListing(_state.current_book)
+    self:openHome("shelf", { reader_book = book })
     return true
 end
 
 function FanQiePlugin:onShowFanQieBookshelf()
     if not (self.ui and self.ui.document) then
-        self:showBookshelf()
+        self:openHome("shelf")
     end
     return true
 end

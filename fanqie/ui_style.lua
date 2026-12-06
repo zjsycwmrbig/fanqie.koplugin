@@ -67,60 +67,19 @@ S.paper   = Blitbuffer.COLOR_WHITE     -- 页面底色
 
 -- ------------------------------------------------------------------ 圆角
 
---- 卡片 / 封面圆角半径。
+--- 卡片 / 封面圆角半径（统一 Suwayomi 扁平墨水屏风格：0 圆角，利落直角描边）。
 function S.radius()
-    return S.sz(6)
+    return 0
 end
 
---- 胶囊圆角：按实际高度取半高，两端才是完整半圆。
-function S.pillRadius(height)
-    return math.max(1, math.floor((tonumber(height) or 1) / 2))
+--- 胶囊圆角（统一扁平风格：0 圆角）。
+function S.pillRadius(_height)
+    return 0
 end
 
--- 圆角裁切容器：先画子件，再把四角弧外的像素涂成背景色。
--- 半径会夹到短边一半；无背景色或半径为 0 时退化成直接绘制（不裁）。
-local RoundedClip = WidgetContainer:extend{
-    radius = 0,
-    background = nil,
-}
-
---- 尺寸由构造时传入的 dimen 决定，不随子件变化。
-function RoundedClip:getSize()
-    return self.dimen
-end
-
-function RoundedClip:paintTo(bb, x, y)
-    if self[1] == nil then return end
-    self[1]:paintTo(bb, x, y)
-    local w, h, r = self.dimen.w, self.dimen.h, self.radius
-    local color = self.background
-    if not color or not r or r <= 0 then return end
-    r = math.min(r, math.floor(math.min(w, h) / 2))
-    local rr = (r - 0.5) * (r - 0.5)
-    for dy = 0, r - 1 do
-        for dx = 0, r - 1 do
-            if (dx + 0.5 - r + 0.5) ^ 2 + (dy + 0.5 - r + 0.5) ^ 2 > rr then
-                bb:setPixel(x + dx, y + dy, color)
-                bb:setPixel(x + w - 1 - dx, y + dy, color)
-                bb:setPixel(x + dx, y + h - 1 - dy, color)
-                bb:setPixel(x + w - 1 - dx, y + h - 1 - dy, color)
-            end
-        end
-    end
-end
-
---- 把子件按给定半径裁成圆角（用 background 抹角）。
---- ⚠️ 必须放在 FrameContainer **外层**：FrameContainer 的 radius 只作用于它自己画的
----    背景与描边，子件（封面图）仍是方角，会在四角戳出来。
-function S.clip(child, radius, background)
-    if not child then return nil end
-    local size = child:getSize()
-    return RoundedClip:new{
-        dimen = Geom:new{ w = size.w, h = size.h },
-        radius = radius or S.radius(),
-        background = background or S.paper,
-        child,
-    }
+--- 扁平风格无需像素抹角，直接返回子件。
+function S.clip(child, _radius, _background)
+    return child
 end
 
 -- ------------------------------------------------------------------ 组件

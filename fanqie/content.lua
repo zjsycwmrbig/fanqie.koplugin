@@ -51,41 +51,40 @@ local Content = {}
 ---   * 没有这个 meta = 旧文件 ⇒ 版本 0，同样走升级；
 ---   * 版本相同 ⇒ 一个字节都不碰（只读前 600 字节判断，不读全文）。
 --- 🔴 改动本文件产出的 HTML 结构 / 内置样式时 **+1**，否则老缓存永远不会更新。
-Content.CHAPTER_FORMAT = 2
--- v2.16.26 = 2：「整段可点」的视觉标记从实线下划线（text-decoration）换成
--- 虚线（border-bottom dashed）。crengine 的 `text-decoration` 只有
--- underline/overline/line-through/blink，没有 style 属性 ⇒ CSS 画不出虚线；
--- 但内联元素的 border 走 lvtextfm 的 drawBorder，`border-style: dashed`
--- 会映射成 dot=interval=3×border_width 的虚线（lvtextfm.cpp drawBorder）。
--- 老缓存里是旧的 underline 规则 ⇒ 靠结构版本 +1 触发就地升级（见 upgrade_chapter_file）。
+Content.CHAPTER_FORMAT = 3
 
---- 段评相关的内置样式。缓存升级（`upgrade_chapter_file`）与新下载
---- （`save_chapter_html`）共用这一份，避免两边写两套、改一处忘一处。
----
---- 两处语义：
----   * `a.para-comment`：正文里的段评数字气泡。以前是 `0.5em`，用户实测
----     「比正文小太多、不好点」⇒ 提到 `0.72em`（仍是上标，不打断行距观感），
----     左右各留 2px 让命中区宽一点。
----   * `a.para-hit`：**整段可点**。把有段评的段落正文包进一个自指链接
----     （`href="fanqie-para:#N"`），点段落任意位置都能打开该段评论；虚线下划线
----     （border-bottom dashed）是「这一段有评论」的视觉提示 —— 用 border 而不是
----     text-decoration，因为 crengine 不支持虚线的 text-decoration（见上）。
----     边框色不写 = 继承 currentcolor，跟随正文颜色。`text-decoration: none`
----     显式关掉链接默认的下划线，避免和 border 双重标记。
-Content.PARA_CSS = [[
-a.para-comment {
-  font-size: 0.72em !important;
-  vertical-align: super;
-  text-decoration: none;
-  margin: 0 2px;
-}
-a.para-hit {
-  color: inherit;
-  text-decoration: none;
-  border-bottom-width: 1px;
-  border-bottom-style: dashed;
-}
-]]
+-- 动态段评内联标签样式（与起点插件完全统一：纯白底、未缓存虚框、请求中黑色虚框、已缓存黑色实框）
+function Content.comment_css_rule(enabled)
+    if enabled == false then
+        return "/*FQ_CMT_STYLE*/a.para-comment{display:none !important;}/*FQ_CMT_END*/"
+    end
+    return "/*FQ_CMT_STYLE*/"
+        .. "a.para-comment{display:inline;font-size:0.74em !important;vertical-align:baseline;text-decoration:none;border:1px dashed #666;border-radius:3px;padding:0 4px;margin-left:5px;background:#fff;color:#333;}"
+        .. "a.para-comment.loading{border:1px dashed #000;background:#fff;color:#000;}"
+        .. "a.para-comment.cached{border:1px solid #000;background:#fff;color:#000;}"
+        .. "/*FQ_CMT_END*/"
+end
+
+function Content.comment_tag_html(idx, count, state)
+    local n = tonumber(count) or 0
+    local cls, label
+    if state == "loading" then
+        cls = "para-comment loading"
+        label = "请求中…"
+    elseif state == "cached" then
+        cls = "para-comment cached"
+        label = string.format("%d评", n)
+    else
+        cls = "para-comment"
+        label = string.format("%d评", n)
+    end
+    return string.format(
+        '<a class="%s" role="doc-noteref" href="fanqie-para:#%d">%s</a>',
+        cls, tonumber(idx) or 0, label
+    )
+end
+
+Content.PARA_CSS = Content.comment_css_rule(true) .. "\n"
 
 -- 图片阶段的「整章判失败」闸门（两个阈值都只影响**整体失败**，不影响零星失败）
 --  * IMAGE_ATTEMPT_FAIL_ABORT：连续失败到这个数且**一张都没成功** ⇒ 立刻中断本章。
@@ -440,18 +439,15 @@ end
 ---@param path string
 ---@param want_hit boolean|nil 是否需要整段锚点（缺省 true）
 ---@return boolean changed 真的改写了文件才 true
-function Content.upgrade_chapter_file(path, want_hit)
+function Content.upgrade_chapter_file(path, want_hit, comment_enabled)
     if not (H.is_str(path) and path ~= "" and H.file_exists(path)) then return false end
     local cur, cur_hit = Content.chapter_meta(path)
     if not cur then return false end
-    if want_hit == nil then want_hit = true end
+    if want_hit == nil then want_hit = false end
     local want = want_hit and 1 or 0
     if cur >= Content.CHAPTER_FORMAT and cur_hit == want then return false end
 
     local ok_size, size = pcall(function()
-        -- 🔴 用 `libs/libkoreader-lfs`，与上面 `get_cache_index` 一致：
-        -- 裸 `lfs` 在部分平台上 require 不到 ⇒ pcall 静默失败 ⇒ 体积判断被跳过，
-        -- 几 MB 的漫画图集会走整文件读-改-写。
         local lfs = require("libs/libkoreader-lfs")
         return lfs.attributes(path, "size")
     end)
@@ -463,25 +459,39 @@ function Content.upgrade_chapter_file(path, want_hit)
     f:close()
     if type(html) ~= "string" or html == "" then return false end
 
-    -- 1. 样式（只补一次：带 para-hit 规则的文件必然已经补过）
-    if not html:find("a.para%-hit", 1, false) then
-        html = html:gsub("</head>", "<style>\n" .. Content.PARA_CSS .. "</style>\n</head>", 1)
-    elseif (cur or 0) < 2 and html:find("text-decoration: underline", 1, true) then
-        -- 1b. format < 2：实线下划线 → 虚线 border（v2.16.26 的样式，见 PARA_CSS）
-        html = html:gsub("text%-decoration: underline;",
-            "text%-decoration: none;\n  border%-bottom%-width: 1px;\n  border%-bottom%-style: dashed;")
+    -- 1. 统一样式块 /*FQ_CMT_STYLE*/.../*FQ_CMT_END*/
+    local css_rule = Content.comment_css_rule(comment_enabled ~= false)
+    if html:find("/*FQ_CMT_STYLE*/", 1, true) then
+        html = html:gsub("/%*FQ_CMT_STYLE%*/.-/%*FQ_CMT_END%*/", function() return css_rule end, 1)
+    else
+        html = html:gsub("</head>", "<style>\n" .. css_rule .. "\n</style>\n</head>", 1)
     end
-    -- 2. 整段锚点：开则补、关则拆
+
+    -- 2. 拆掉旧版整段下划线锚点（默认关闭）
     if want == 1 then
         if not html:find('class="para%-hit"') then
             html = Content.wrap_para_hits(html)
         end
     elseif html:find('class="para%-hit"') then
-        -- `para-hit` 里**绝不**再嵌别 `<a>`（wrap_para_hits 是按气泡切段的），
-        -- 所以非贪婪 `.-` 到第一个 `</a>` 就是这一段的结尾，拆得干净。
         html = html:gsub('<a class="para%-hit"[^>]-([%s%S]-)</a>', "%1")
     end
-    -- 3. 两个标记（放 <head> 最前面，600 字节窗口才抓得到）
+
+    -- 3. 升级旧气泡 `<a class="para-comment"...>N</a>` 为标准内联标签 `N评`
+    if (cur or 0) < 3 then
+        html = html:gsub('<a%s+class="para%-comment[^"]*"[^>]-href%s*=%s*["\']fanqie%-para:%s*#?(%d+)["\'][^>]*>(.-)</a>',
+            function(idx_s, inner)
+                local idx = tonumber(idx_s)
+                local n = tonumber((inner or ""):match("(%d+)"))
+                if idx and n and n > 0 then
+                    return Content.comment_tag_html(idx, n, "idle")
+                end
+                return ""
+            end)
+    end
+
+    -- 4. 更新 <head> 结构版本标记（先清除旧 meta 再写入，保证 600 字节窗口内唯一）
+    html = html:gsub('<meta%s+name="fanqie%-format"[^>]*/>%s*', "")
+    html = html:gsub('<meta%s+name="fanqie%-hit"[^>]*/>%s*', "")
     local meta = '<meta name="fanqie-format" content="' .. tostring(Content.CHAPTER_FORMAT) .. '"/>'
         .. '<meta name="fanqie-hit" content="' .. tostring(want) .. '"/>'
     if html:find("<head>", 1, true) then
@@ -499,6 +509,74 @@ function Content.upgrade_chapter_file(path, want_hit)
     return true
 end
 
+-- 原地更新章节 HTML 中某一段的段评标签状态 ("idle" | "loading" | "cached")
+function Content.update_comment_tag_state(html_path, idx, count, state)
+    if not (H.is_str(html_path) and html_path ~= "" and H.file_exists(html_path)) then
+        return false
+    end
+    local f = io.open(html_path, "r")
+    if not f then return false end
+    local html = f:read("*a")
+    f:close()
+    if type(html) ~= "string" or html == "" then return false end
+    local idx_n = tonumber(idx)
+    if not idx_n then return false end
+    local pat = '<a%s+class="para%-comment[^"]*"[^>]-href%s*=%s*["\']fanqie%-para:%s*#?' .. tostring(idx_n) .. '["\'][^>]*>.-</a>'
+    local repl = Content.comment_tag_html(idx_n, count, state)
+    local updated, n = html:gsub(pat, function() return repl end, 1)
+    if n == 0 or updated == html then return false end
+    return pcall(H.write_file, html_path, updated)
+end
+
+-- 同步段评显示开关到所有已缓存章节 HTML，并即时重载当前正在读的番茄章节
+function Content.sync_comment_tag_style(settings, enabled)
+    local rule = Content.comment_css_rule(enabled ~= false)
+    local lfs = require("libs/libkoreader-lfs")
+    local root = settings and settings.cache_dir
+    if H.is_str(root) and H.dir_exists(root) then
+        local ok_top, iter, dobj = pcall(lfs.dir, root)
+        if ok_top and type(iter) == "function" then
+            pcall(function()
+                for entry in iter, dobj do
+                    if entry ~= "." and entry ~= ".." and entry ~= "covers" and entry ~= "store_covers" and entry ~= "comment_images" then
+                        local bdir = H.join_path(root, entry)
+                        if lfs.attributes(bdir, "mode") == "directory" then
+                            local ok_b, biter, bdobj = pcall(lfs.dir, bdir)
+                            if ok_b and type(biter) == "function" then
+                                for fname in biter, bdobj do
+                                    if fname:match("^chapter_.*%.html$") then
+                                        local p = H.join_path(bdir, fname)
+                                        local sz = lfs.attributes(p, "size") or 0
+                                        if sz > 0 and sz <= 1536 * 1024 then
+                                            local f = io.open(p, "r")
+                                            if f then
+                                                local html = f:read("*a")
+                                                f:close()
+                                                local updated, n = html:gsub("/%*FQ_CMT_STYLE%*/.-/%*FQ_CMT_END%*/",
+                                                    function() return rule end, 1)
+                                                if n > 0 and updated ~= html then
+                                                    pcall(H.write_file, p, updated)
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end)
+        end
+    end
+    local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
+    local ok_s, State = pcall(require, "fanqie.state")
+    if ok_r and ReaderUI and ReaderUI.instance and ReaderUI.instance.document
+            and ok_s and State and State.isCurrentDocFanqie(ReaderUI.instance.document.file)
+            and ReaderUI.instance.reloadDocument then
+        pcall(function() ReaderUI.instance:reloadDocument(nil, true) end)
+    end
+end
+
 -- Find a chapter file directly from filesystem, even if cache index is missing.
 --- 顺带按「结构版本 / 整段可点开关」就地升级缓存（见 `upgrade_chapter_file`）。
 --- ⚠️ 升级失败**不影响返回路径**：宁可让用户看到旧样式，也不能让章节打不开。
@@ -507,11 +585,15 @@ function Content.find_chapter_file(settings, book_id, item_id)
     if not dir then return nil end
     local expected_path = dir .. "/chapter_" .. tostring(item_id) .. ".html"
     if H.file_exists(expected_path) then
-        local want_hit = true
+        local want_hit = false
         if settings and settings.getParaTapWhole then
-            want_hit = settings:getParaTapWhole() ~= false
+            want_hit = settings:getParaTapWhole() == true
         end
-        pcall(Content.upgrade_chapter_file, expected_path, want_hit)
+        local cmt_on = true
+        if settings and settings.getParaReviewEnabled then
+            cmt_on = settings:getParaReviewEnabled() ~= false
+        end
+        pcall(Content.upgrade_chapter_file, expected_path, want_hit, cmt_on)
         return expected_path
     end
     return nil
@@ -841,10 +923,7 @@ function Content.clean_chapter_content(raw_content, title, opts)
         --    `scheme://path#fragment` 形状，crengine 只认成可跳转链接，
         --    并把整个 href 原样交给 UI 层（我们两处匹配都按 `#?%d+` 取号）。
         --    顺带加 role/aria：个别版本会据此抑制「外部链接」提示。
-        comment_bubbles[idx] = string.format(
-            '<a class="para-comment" role="doc-noteref" href="fanqie-para:#%d">%d</a>',
-            idx, n
-        )
+        comment_bubbles[idx] = n > 0 and Content.comment_tag_html(idx, n, "idle") or ""
         return "\001CMT" .. idx .. "\001"
     end)
     -- 2. 匹配不带 count 的 <comment ident="..." />
@@ -854,10 +933,7 @@ function Content.clean_chapter_content(raw_content, title, opts)
         if #comment_samples < 3 then
             table.insert(comment_samples, string.format('<comment ident="%s" />', ident:sub(1, 80)))
         end
-        comment_bubbles[idx] = string.format(
-            '<a class="para-comment" role="doc-noteref" href="fanqie-para:#%d">0</a>',
-            idx
-        )
+        comment_bubbles[idx] = ""
         return "\001CMT" .. idx .. "\001"
     end)
 
@@ -1106,9 +1182,8 @@ function Content.clean_chapter_content(raw_content, title, opts)
         logger.info(LOG_MODULE, "[段评] 气泡还原: restored=" .. restored_count .. "/" .. comment_count)
     end
 
-    -- 整段可点（v2.16.24）：把有段评的段落正文也包成链接，点段落任意位置即可打开
-    -- 该段评论（原来是「只能点那个小数字」）。`opts.para_tap_whole == false` 时不做。
-    if comment_count > 0 and not (opts and opts.para_tap_whole == false) then
+    -- 整段可点默认关闭（改由行尾标签至屏幕右边缘的长按热区触发，保持正文干净）
+    if comment_count > 0 and opts and opts.para_tap_whole == true then
         result = Content.wrap_para_hits(result)
         if logger then
             local hits = 0
@@ -1849,15 +1924,21 @@ function Content.save_chapter_html(settings, book, chapter, xhtml, assets, css)
     --
     -- `<meta name="fanqie-format">` 是**结构版本**：`Content.chapter_format` 靠它
     -- 判断缓存是不是旧格式（旧文件没有这个 meta ⇒ 0 ⇒ 打开时就地升级）。
+    local cmt_on = true
+    if settings and settings.getParaReviewEnabled then
+        cmt_on = settings:getParaReviewEnabled() ~= false
+    end
+    local para_css = Content.comment_css_rule(cmt_on) .. "\n"
     local html = [[<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"/>
 <meta name="fanqie-format" content="]] .. tostring(Content.CHAPTER_FORMAT) .. [["/>
+<meta name="fanqie-hit" content="0"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>]] .. xml_escape(title) .. [[</title>
 <style>
-]] .. css .. Content.PARA_CSS .. [[
+]] .. css .. para_css .. [[
 </style>
 </head>
 <body>
@@ -2032,6 +2113,108 @@ function Content.load_para_reviews_index(settings, book_id, item_id)
         return {}
     end
     return data
+end
+
+-- ===========================================================================
+-- 段评内容本地持久化缓存（跨重启保留：已缓存标签显示实框，再次查看零网络等待）
+-- ===========================================================================
+local function serialize_lua_val(v, depth)
+    depth = depth or 0
+    if depth > 6 then return "nil" end
+    local t = type(v)
+    if t == "string" then
+        return string.format("%q", v)
+    elseif t == "number" or t == "boolean" then
+        return tostring(v)
+    elseif t == "table" then
+        local out = { "{" }
+        local n = #v
+        for i = 1, n do
+            out[#out + 1] = serialize_lua_val(v[i], depth + 1) .. ","
+        end
+        for k, val in pairs(v) do
+            if not (type(k) == "number" and k >= 1 and k <= n and math.floor(k) == k) then
+                if type(k) == "string" and k:match("^[%a_][%w_]*$") then
+                    out[#out + 1] = k .. "=" .. serialize_lua_val(val, depth + 1) .. ","
+                elseif type(k) == "string" or type(k) == "number" then
+                    out[#out + 1] = "[" .. serialize_lua_val(k, depth + 1) .. "]=" .. serialize_lua_val(val, depth + 1) .. ","
+                end
+            end
+        end
+        out[#out + 1] = "}"
+        return table.concat(out)
+    end
+    return "nil"
+end
+
+function Content.para_comment_cache_dir(settings, book_id)
+    local dir = H.join_path(Content.book_cache_dir(settings, book_id), "para_comments")
+    H.make_dir(dir)
+    return dir
+end
+
+function Content.para_comment_cache_path(settings, book_id, item_id, idx)
+    local dir = Content.para_comment_cache_dir(settings, book_id)
+    return H.join_path(dir, string.format("p_%s_%d.lua", tostring(item_id), tonumber(idx) or 0))
+end
+
+function Content.load_para_comment_cache(settings, book_id, item_id, idx)
+    if not (settings and book_id and item_id and idx) then return nil end
+    local dir = H.join_path(Content.book_cache_dir(settings, book_id), "para_comments")
+    local path = H.join_path(dir, string.format("p_%s_%d.lua", tostring(item_id), tonumber(idx) or 0))
+    if not H.file_exists(path) then return nil end
+    local ok, data = pcall(dofile, path)
+    if ok and type(data) == "table" and type(data.comments) == "table" then
+        return data
+    end
+    return nil
+end
+
+function Content.save_para_comment_cache(settings, book_id, item_id, idx, payload)
+    if not (settings and book_id and item_id and idx and type(payload) == "table") then return false end
+    local path = Content.para_comment_cache_path(settings, book_id, item_id, idx)
+    local compact = {}
+    for _i, c in ipairs(payload.comments or {}) do
+        compact[#compact + 1] = {
+            comment_id = c.comment_id and tostring(c.comment_id) or nil,
+            user_name = tostring(c.user_name or c.username or "匿名"),
+            text = tostring(c.text or ""),
+            digg_count = tonumber(c.digg_count or c.like_count) or 0,
+            reply_count = tonumber(c.reply_count) or 0,
+            create_time = c.create_time,
+            titles = type(c.titles) == "table" and c.titles or nil,
+        }
+    end
+    local record = {
+        updated_at = os.time(),
+        total = tonumber(payload.total) or #compact,
+        has_more = payload.has_more == true,
+        cursor = tostring(payload.cursor or ""),
+        comments = compact,
+    }
+    return pcall(H.write_file, path, "return " .. serialize_lua_val(record))
+end
+
+function Content.clear_para_comment_cache(settings)
+    local lfs = require("libs/libkoreader-lfs")
+    local root = settings and settings.cache_dir
+    if not (H.is_str(root) and H.dir_exists(root)) then return 0 end
+    local removed = 0
+    local ok_top, iter, dobj = pcall(lfs.dir, root)
+    if ok_top and type(iter) == "function" then
+        pcall(function()
+            for entry in iter, dobj do
+                if entry ~= "." and entry ~= ".." then
+                    local pdir = H.join_path(H.join_path(root, entry), "para_comments")
+                    if lfs.attributes(pdir, "mode") == "directory" then
+                        H.delete_dir(pdir)
+                        removed = removed + 1
+                    end
+                end
+            end
+        end)
+    end
+    return removed
 end
 
 return Content

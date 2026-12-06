@@ -12,10 +12,9 @@ local M = {
     --   症状与没升级一模一样（v2.16.21 的 _mark_link_v2 同一个坑）。
     _mark_nav = "_fanqie_patch_nav_v4",
     -- v2.16.21：段评拦截从「只拦 onGotoLink」升级为「onTap 主拦 + onGotoLink 兜底」。
-    -- 🔴 必须换新标记：老版本装过的设备上 `_mark_link` 已经是 true，
-    --    若沿用旧标记，`install()` 第一行 `if verifyPatched() then return end`
-    --    会直接返回 ⇒ 新加的 onTap 层永远装不上，症状与没升级一模一样。
-    _mark_link_v2 = "_fanqie_patch_link_v2",
+    -- v3：短按穿透正常翻页，改为长按标签或其右侧至屏边热区触发段评（与起点插件手势一致）。
+    _mark_link_v2 = "_fanqie_patch_link_v3",
+    _mark_hold = "_fanqie_patch_hold_v1",
 }
 
 local H = require("fanqie.helper")
@@ -23,8 +22,6 @@ local H = require("fanqie.helper")
 M.verifyPatched = function(modname)
     if modname == "ReaderLink" then
         local ReaderLink = require("apps/reader/modules/readerlink")
-        -- 版本化的新标记是唯一判据：老设备上的 _mark_link 已被旧补丁置 true，
-        -- 不能再当「装好了」的证据（见 M._mark_link_v2 注释）。
         return ReaderLink[M._mark_link_v2] == true
     end
     -- 默认检查所有补丁是否都已安装
@@ -32,6 +29,8 @@ M.verifyPatched = function(modname)
     if ReaderToc[M._mark] ~= true then return false end
     local ReaderLink = require("apps/reader/modules/readerlink")
     if ReaderLink[M._mark_link_v2] ~= true then return false end
+    local ok_h, ReaderHighlight = pcall(require, "apps/reader/modules/readerhighlight")
+    if ok_h and ReaderHighlight and ReaderHighlight[M._mark_hold] ~= true then return false end
     -- 导航补丁（ReaderPaging & ReaderRolling）— 版本化检查
     local ReaderPaging = require("apps/reader/modules/readerpaging")
     if ReaderPaging[M._mark_nav] ~= true then return false end
@@ -294,21 +293,42 @@ M.install = function()
         return idx
     end
 
+    local function fanqie_para_at_point(ui, x, y)
+        local rl = ui and ui.link
+        if not (rl and not ui.paging and type(rl.getLinkFromGes) == "function") then return nil end
+        local ok_l, link = pcall(rl.getLinkFromGes, rl, { pos = { x = x, y = y } })
+        local a_xp = ok_l and type(link) == "table" and link.a_xpointer or nil
+        return a_xp and fanqie_para_idx_from_a_xpointer(ui, a_xp) or nil
+    end
+
+    -- 长按热区：落在段评标签上，或标签右侧直至屏幕右边缘的同一行区域。
+    -- 向左扫描仅在当前位置位于标签本身或其右侧时命中，标签左侧正文仍保留原生查词/划线。
+    local function fanqie_para_in_tag_to_right_zone(ui, x, y)
+        for _i, dy in ipairs({ 0, -10, 10 }) do
+            local idx = fanqie_para_at_point(ui, x, y + dy)
+            if idx then return idx end
+        end
+        local step = 24
+        for tx = x - step, 24, -step do
+            local idx = fanqie_para_at_point(ui, tx, y)
+            if idx then return idx end
+        end
+        for _i, dy in ipairs({ -10, 10 }) do
+            for tx = x - step, 24, -step do
+                local idx = fanqie_para_at_point(ui, tx, y + dy)
+                if idx then return idx end
+            end
+        end
+        return nil
+    end
+
+    -- 短按穿透：短按段评标签直接返回 false，让翻页手势正常工作，也不弹「无效链接」。
     if not ReaderLink[M._mark_link_v2] then
         local original_onTap = ReaderLink.onTap
         function ReaderLink:onTap(arg, ges)
             if self.ui and is_fanqie_path(nil, self.ui) and ges and ges.pos
-                    and not self.ui.paging
-                    and type(self.getLinkFromGes) == "function" then
-                -- 只有一个精确命中的 <a> 才拦（getLinkFromGes 内部已做
-                -- 「点是否落在链接上」的坐标判定），不扩张点击热区。
-                local ok_l, link = pcall(self.getLinkFromGes, self, ges)
-                local a_xp = ok_l and type(link) == "table" and link.a_xpointer or nil
-                local idx = a_xp and fanqie_para_idx_from_a_xpointer(self.ui, a_xp) or nil
-                if idx then
-                    self.ui:handleEvent(Event:new("FanQieParaReview", idx))
-                    return true
-                end
+                    and fanqie_para_at_point(self.ui, ges.pos.x, ges.pos.y) then
+                return false
             end
             return original_onTap(self, arg, ges)
         end
@@ -316,29 +336,49 @@ M.install = function()
         local original_onGotoLink = ReaderLink.onGotoLink
         function ReaderLink:onGotoLink(link, neglect_current_location, allow_footnote_popup)
             if link and is_fanqie_path(nil, self.ui) then
-                -- crengine: link.xpointer；PDF: link.uri
-                local link_url = nil
-                if self.ui.paging then
-                    link_url = link.uri
-                else
-                    link_url = link.xpointer
-                end
+                local link_url = self.ui.paging and link.uri or link.xpointer
                 if link_url and type(link_url) == "string"
                     and link_url:find("^fanqie%-para:") then
-                    -- `#?` 兼容旧缓存里的 `fanqie-para:18` 与新格式 `fanqie-para:#18`
-                    local idx = tonumber(link_url:match("fanqie%-para:%s*#?(%d+)"))
-                    if idx then
-                        self.ui:handleEvent(Event:new("FanQieParaReview", idx))
-                        return true
-                    end
+                    return true
                 end
             end
             return original_onGotoLink(self, link, neglect_current_location,
                 allow_footnote_popup)
         end
         ReaderLink[M._mark_link_v2] = true
-        -- 老标记也顺手置上：万一有其他代码还在看它，别让它变成 false
         ReaderLink[M._mark_link] = true
+    end
+
+    -- =========================================================================
+    -- 补丁6：ReaderHighlight — 长按段评标签或其右侧至屏边触发段评侧栏
+    -- =========================================================================
+    local ok_h, ReaderHighlight = pcall(require, "apps/reader/modules/readerhighlight")
+    if ok_h and ReaderHighlight and not ReaderHighlight[M._mark_hold] then
+        local original_onHold = ReaderHighlight.onHold
+        function ReaderHighlight:onHold(arg, ges)
+            if self.ui and ges and ges.pos and is_fanqie_path(nil, self.ui) then
+                local idx = fanqie_para_in_tag_to_right_zone(self.ui, ges.pos.x, ges.pos.y)
+                if idx then
+                    if type(self.clear) == "function" then pcall(self.clear, self) end
+                    self._fanqie_swallow_release = true
+                    self.ui:handleEvent(Event:new("FanQieParaReview", idx))
+                    return true
+                end
+            end
+            return original_onHold(self, arg, ges)
+        end
+
+        local original_onHoldRelease = ReaderHighlight.onHoldRelease
+        if type(original_onHoldRelease) == "function" then
+            function ReaderHighlight:onHoldRelease(arg, ges)
+                if self._fanqie_swallow_release then
+                    self._fanqie_swallow_release = nil
+                    return true
+                end
+                return original_onHoldRelease(self, arg, ges)
+            end
+        end
+        ReaderHighlight[M._mark_hold] = true
     end
 end
 

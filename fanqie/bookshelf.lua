@@ -147,6 +147,9 @@ end
 
 local Bookshelf = {}
 
+Bookshelf.load_shelf_cache = load_shelf_cache
+Bookshelf.save_shelf_cache = save_shelf_cache
+
 -- 清除书架缓存：三层同步清理
 --   1. SHELF_MEM_CACHE（显示层内存缓存）
 --   2. client.SHELF_CACHE（API 短缓存）

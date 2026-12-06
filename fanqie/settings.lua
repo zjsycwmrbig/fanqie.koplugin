@@ -89,16 +89,22 @@ local defaults = {
     -- 网格**列数与行数都显式**（缺省 3×4）：行数不再由列宽反推 —— 反推的结果
     -- 随字号/DPI 漂移，用户没法预期也没法调。0 = 按屏高自动（老配置兜底）。
     ui = {
-        shelf = "list",
-        store = "list",
+        shelf = "grid",
+        store = "grid",
         grid_cols = 3,
         grid_rows = 4,
+        toc_desc = false,
+    },
+    comment = {
+        side = "right",
+        width = 65,
+        font_size = 16,
+        hold_ms = 300,
     },
     -- 段评开关（持久化到用户设置，重启后保持）
-    para_review_enabled = false,
-    -- 段评「整段可点」：把有段评的段落正文也包成链接（点段落任意位置打开该段评论，
-    -- 段落带下划线提示）。默认开 —— 段评数字是上标小字，单独点不好点。
-    para_tap_whole = true,
+    para_review_enabled = true,
+    -- 段评「整段可点」：新风格默认关闭，采用行尾标签至屏幕右边缘的长按热区
+    para_tap_whole = false,
     download_dir = "",
     config_loaded = true,
 }
@@ -506,7 +512,7 @@ end
 
 -- 段评开关持久化读写
 function Settings:getParaReviewEnabled()
-    return self:get("para_review_enabled", false) == true
+    return self:get("para_review_enabled", true) == true
 end
 
 function Settings:setParaReviewEnabled(enabled)
@@ -514,13 +520,83 @@ function Settings:setParaReviewEnabled(enabled)
     self:flush()
 end
 
--- 段评「整段可点」开关持久化读写
+-- 段评「整段可点」开关持久化读写（已由行尾长按热区替代，默认 false）
 function Settings:getParaTapWhole()
-    return self:get("para_tap_whole", true) == true
+    return self:get("para_tap_whole", false) == true
 end
 
 function Settings:setParaTapWhole(enabled)
     self:set("para_tap_whole", enabled == true)
+    self:flush()
+end
+
+-- ===== 评论侧栏偏好（与起点 / Suwayomi 风格统一）=====
+function Settings:get_comment_side()
+    local c = self:get("comment")
+    local v = type(c) == "table" and c.side or "right"
+    return (v == "left") and "left" or "right"
+end
+
+function Settings:set_comment_side(v)
+    local c = self:get("comment")
+    if type(c) ~= "table" then c = {} end
+    c.side = (v == "left") and "left" or "right"
+    self:set("comment", c)
+    self:flush()
+end
+
+function Settings:get_comment_width()
+    local c = self:get("comment")
+    local n = math.floor(tonumber(type(c) == "table" and c.width) or 65)
+    return math.max(55, math.min(85, n))
+end
+
+function Settings:set_comment_width(v)
+    local c = self:get("comment")
+    if type(c) ~= "table" then c = {} end
+    c.width = math.max(55, math.min(85, math.floor(tonumber(v) or 65)))
+    self:set("comment", c)
+    self:flush()
+end
+
+function Settings:get_comment_font_size()
+    local c = self:get("comment")
+    local n = math.floor(tonumber(type(c) == "table" and c.font_size) or 16)
+    return math.max(12, math.min(24, n))
+end
+
+function Settings:set_comment_font_size(v)
+    local c = self:get("comment")
+    if type(c) ~= "table" then c = {} end
+    c.font_size = math.max(12, math.min(24, math.floor(tonumber(v) or 16)))
+    self:set("comment", c)
+    self:flush()
+end
+
+function Settings:get_comment_hold_ms()
+    local c = self:get("comment")
+    local n = math.floor(tonumber(type(c) == "table" and c.hold_ms) or 300)
+    return math.max(150, math.min(800, n))
+end
+
+function Settings:set_comment_hold_ms(v)
+    local c = self:get("comment")
+    if type(c) ~= "table" then c = {} end
+    c.hold_ms = math.max(150, math.min(800, math.floor(tonumber(v) or 300)))
+    self:set("comment", c)
+    self:flush()
+end
+
+function Settings:get_toc_desc()
+    local ui = self:get("ui")
+    return type(ui) == "table" and ui.toc_desc == true or false
+end
+
+function Settings:set_toc_desc(desc)
+    local ui = self:get("ui")
+    if type(ui) ~= "table" then ui = {} end
+    ui.toc_desc = desc == true
+    self:set("ui", ui)
     self:flush()
 end
 
