@@ -100,6 +100,9 @@ local defaults = {
         width = 65,
         font_size = 16,
         hold_ms = 300,
+        cache_include = true,
+        cache_mode = "count", -- "count" (≥N评) | "all" (全部有评段) | "none" (仅正文)
+        cache_min_count = 10,
     },
     -- 段评开关（持久化到用户设置，重启后保持）
     para_review_enabled = true,
@@ -583,6 +586,53 @@ function Settings:set_comment_hold_ms(v)
     local c = self:get("comment")
     if type(c) ~= "table" then c = {} end
     c.hold_ms = math.max(150, math.min(800, math.floor(tonumber(v) or 300)))
+    self:set("comment", c)
+    self:flush()
+end
+
+-- ===== 预缓存评论策略（与起点插件一致：可开关、可预选范围与阈值）=====
+function Settings:get_cache_include_comments()
+    local c = self:get("comment")
+    if type(c) == "table" and c.cache_include ~= nil then
+        return c.cache_include == true
+    end
+    return true
+end
+
+function Settings:set_cache_include_comments(on)
+    local c = self:get("comment")
+    if type(c) ~= "table" then c = {} end
+    c.cache_include = on == true
+    self:set("comment", c)
+    self:flush()
+end
+
+function Settings:get_comment_cache_mode()
+    local c = self:get("comment")
+    local v = type(c) == "table" and c.cache_mode or "count"
+    if v == "all" or v == "count" or v == "none" then return v end
+    return "count"
+end
+
+function Settings:set_comment_cache_mode(v)
+    if v ~= "all" and v ~= "count" and v ~= "none" then v = "count" end
+    local c = self:get("comment")
+    if type(c) ~= "table" then c = {} end
+    c.cache_mode = v
+    self:set("comment", c)
+    self:flush()
+end
+
+function Settings:get_comment_min_count()
+    local c = self:get("comment")
+    local n = math.floor(tonumber(type(c) == "table" and c.cache_min_count) or 10)
+    return math.max(1, math.min(500, n))
+end
+
+function Settings:set_comment_min_count(v)
+    local c = self:get("comment")
+    if type(c) ~= "table" then c = {} end
+    c.cache_min_count = math.max(1, math.min(500, math.floor(tonumber(v) or 10)))
     self:set("comment", c)
     self:flush()
 end

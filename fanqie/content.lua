@@ -51,14 +51,17 @@ local Content = {}
 ---   * 没有这个 meta = 旧文件 ⇒ 版本 0，同样走升级；
 ---   * 版本相同 ⇒ 一个字节都不碰（只读前 600 字节判断，不读全文）。
 --- 🔴 改动本文件产出的 HTML 结构 / 内置样式时 **+1**，否则老缓存永远不会更新。
-Content.CHAPTER_FORMAT = 3
+Content.CHAPTER_FORMAT = 4
 
 -- 动态段评内联标签样式（与起点插件完全统一：纯白底、未缓存虚框、请求中黑色虚框、已缓存黑色实框）
+-- 同时显式清除任何历史残留 a.para-hit 下滑虚线样式。
 function Content.comment_css_rule(enabled)
+    local no_hit = "a.para-hit{color:inherit !important;border:none !important;border-bottom:none !important;text-decoration:none !important;}"
     if enabled == false then
-        return "/*FQ_CMT_STYLE*/a.para-comment{display:none !important;}/*FQ_CMT_END*/"
+        return "/*FQ_CMT_STYLE*/" .. no_hit .. "a.para-comment{display:none !important;}/*FQ_CMT_END*/"
     end
     return "/*FQ_CMT_STYLE*/"
+        .. no_hit
         .. "a.para-comment{display:inline;font-size:0.74em !important;vertical-align:baseline;text-decoration:none;border:1px dashed #666;border-radius:3px;padding:0 4px;margin-left:5px;background:#fff;color:#333;}"
         .. "a.para-comment.loading{border:1px dashed #000;background:#fff;color:#000;}"
         .. "a.para-comment.cached{border:1px solid #000;background:#fff;color:#000;}"
@@ -439,13 +442,12 @@ end
 ---@param path string
 ---@param want_hit boolean|nil 是否需要整段锚点（缺省 true）
 ---@return boolean changed 真的改写了文件才 true
-function Content.upgrade_chapter_file(path, want_hit, comment_enabled)
+function Content.upgrade_chapter_file(path, _want_hit, comment_enabled, settings)
     if not (H.is_str(path) and path ~= "" and H.file_exists(path)) then return false end
     local cur, cur_hit = Content.chapter_meta(path)
     if not cur then return false end
-    if want_hit == nil then want_hit = false end
-    local want = want_hit and 1 or 0
-    if cur >= Content.CHAPTER_FORMAT and cur_hit == want then return false end
+    -- format >= 4 且无 para-hit 时跳过（幂等快速返回）
+    if cur >= Content.CHAPTER_FORMAT and cur_hit == 0 then return false end
 
     local ok_size, size = pcall(function()
         local lfs = require("libs/libkoreader-lfs")
@@ -459,7 +461,9 @@ function Content.upgrade_chapter_file(path, want_hit, comment_enabled)
     f:close()
     if type(html) ~= "string" or html == "" then return false end
 
-    -- 1. 统一样式块 /*FQ_CMT_STYLE*/.../*FQ_CMT_END*/
+    -- 1. 彻底清除旧版 a.para-hit / a.para-comment 样式块，写入统一 /*FQ_CMT_STYLE*/.../*FQ_CMT_END*/
+    html = html:gsub("a%.para%-hit%s*%b{}", "")
+    html = html:gsub("a%.para%-comment%s*%b{}", "")
     local css_rule = Content.comment_css_rule(comment_enabled ~= false)
     if html:find("/*FQ_CMT_STYLE*/", 1, true) then
         html = html:gsub("/%*FQ_CMT_STYLE%*/.-/%*FQ_CMT_END%*/", function() return css_rule end, 1)
@@ -467,33 +471,31 @@ function Content.upgrade_chapter_file(path, want_hit, comment_enabled)
         html = html:gsub("</head>", "<style>\n" .. css_rule .. "\n</style>\n</head>", 1)
     end
 
-    -- 2. 拆掉旧版整段下划线锚点（默认关闭）
-    if want == 1 then
-        if not html:find('class="para%-hit"') then
-            html = Content.wrap_para_hits(html)
-        end
-    elseif html:find('class="para%-hit"') then
-        html = html:gsub('<a class="para%-hit"[^>]-([%s%S]-)</a>', "%1")
+    -- 2. 彻底拆除所有旧版 <a class="para-hit"...>...</a> 整段下划线包裹（修复缺失 `>` 的正则）
+    if html:find("para%-hit") then
+        html = html:gsub('<a[^>]-class%s*=%s*["\']para%-hit["\'][^>]*>([%s%S]-)</a>', "%1")
     end
 
-    -- 3. 升级旧气泡 `<a class="para-comment"...>N</a>` 为标准内联标签 `N评`
-    if (cur or 0) < 3 then
-        html = html:gsub('<a%s+class="para%-comment[^"]*"[^>]-href%s*=%s*["\']fanqie%-para:%s*#?(%d+)["\'][^>]*>(.-)</a>',
-            function(idx_s, inner)
-                local idx = tonumber(idx_s)
-                local n = tonumber((inner or ""):match("(%d+)"))
-                if idx and n and n > 0 then
-                    return Content.comment_tag_html(idx, n, "idle")
-                end
-                return ""
-            end)
-    end
+    -- 3. 升级气泡标签并同步本地已缓存评论的实框状态
+    local norm = path:gsub("\\", "/")
+    local book_id, item_id = norm:match("/([^/]+)/chapter_([^/]+)%.html$")
+    html = html:gsub('<a%s+class="para%-comment[^"]*"[^>]-href%s*=%s*["\']fanqie%-para:%s*#?(%d+)["\'][^>]*>(.-)</a>',
+        function(idx_s, inner)
+            local idx = tonumber(idx_s)
+            local n = tonumber((inner or ""):match("(%d+)"))
+            if idx and n and n > 0 then
+                local is_cached = settings and book_id and item_id
+                    and Content.has_para_comment_cache(settings, book_id, item_id, idx)
+                return Content.comment_tag_html(idx, n, is_cached and "cached" or "idle")
+            end
+            return ""
+        end)
 
     -- 4. 更新 <head> 结构版本标记（先清除旧 meta 再写入，保证 600 字节窗口内唯一）
     html = html:gsub('<meta%s+name="fanqie%-format"[^>]*/>%s*', "")
     html = html:gsub('<meta%s+name="fanqie%-hit"[^>]*/>%s*', "")
     local meta = '<meta name="fanqie-format" content="' .. tostring(Content.CHAPTER_FORMAT) .. '"/>'
-        .. '<meta name="fanqie-hit" content="' .. tostring(want) .. '"/>'
+        .. '<meta name="fanqie-hit" content="0"/>'
     if html:find("<head>", 1, true) then
         html = html:gsub("<head>", "<head>\n" .. meta, 1)
     else
@@ -503,8 +505,7 @@ function Content.upgrade_chapter_file(path, want_hit, comment_enabled)
     if not ok_w then return false end
     if logger then
         logger.info(LOG_MODULE, "[缓存升级] " .. tostring(path) ..
-            " format " .. tostring(cur) .. "->" .. tostring(Content.CHAPTER_FORMAT) ..
-            " hit " .. tostring(cur_hit) .. "->" .. tostring(want))
+            " format " .. tostring(cur) .. "->" .. tostring(Content.CHAPTER_FORMAT))
     end
     return true
 end
@@ -585,15 +586,11 @@ function Content.find_chapter_file(settings, book_id, item_id)
     if not dir then return nil end
     local expected_path = dir .. "/chapter_" .. tostring(item_id) .. ".html"
     if H.file_exists(expected_path) then
-        local want_hit = false
-        if settings and settings.getParaTapWhole then
-            want_hit = settings:getParaTapWhole() == true
-        end
         local cmt_on = true
         if settings and settings.getParaReviewEnabled then
             cmt_on = settings:getParaReviewEnabled() ~= false
         end
-        pcall(Content.upgrade_chapter_file, expected_path, want_hit, cmt_on)
+        pcall(Content.upgrade_chapter_file, expected_path, false, cmt_on, settings)
         return expected_path
     end
     return nil
@@ -1182,15 +1179,7 @@ function Content.clean_chapter_content(raw_content, title, opts)
         logger.info(LOG_MODULE, "[段评] 气泡还原: restored=" .. restored_count .. "/" .. comment_count)
     end
 
-    -- 整段可点默认关闭（改由行尾标签至屏幕右边缘的长按热区触发，保持正文干净）
-    if comment_count > 0 and opts and opts.para_tap_whole == true then
-        result = Content.wrap_para_hits(result)
-        if logger then
-            local hits = 0
-            for _ in result:gmatch('<a class="para%-hit"') do hits = hits + 1 end
-            logger.info(LOG_MODULE, "[段评] 整段锚点: wrapped=" .. tostring(hits))
-        end
-    end
+    -- 已移除整段下滑虚线（a.para-hit），统一使用行尾内联标签 + 右侧长按热区
 
     -- 图片追踪汇总：对比清洗前后的 <img> 数量，定位"正文插图被清洗"问题
     if logger then
@@ -2158,6 +2147,13 @@ function Content.para_comment_cache_path(settings, book_id, item_id, idx)
     return H.join_path(dir, string.format("p_%s_%d.lua", tostring(item_id), tonumber(idx) or 0))
 end
 
+function Content.has_para_comment_cache(settings, book_id, item_id, idx)
+    if not (settings and book_id and item_id and idx) then return false end
+    local dir = H.join_path(Content.book_cache_dir(settings, book_id), "para_comments")
+    local path = H.join_path(dir, string.format("p_%s_%d.lua", tostring(item_id), tonumber(idx) or 0))
+    return H.file_exists(path)
+end
+
 function Content.load_para_comment_cache(settings, book_id, item_id, idx)
     if not (settings and book_id and item_id and idx) then return nil end
     local dir = H.join_path(Content.book_cache_dir(settings, book_id), "para_comments")
@@ -2168,6 +2164,178 @@ function Content.load_para_comment_cache(settings, book_id, item_id, idx)
         return data
     end
     return nil
+end
+
+-- 按策略预缓存某一章的段评，并原地把已缓存标签更新为实线框（"cached"）。
+-- 可安全运行在 Async 子进程内（不依赖 UI）。
+-- opts: { comment_mode = "count"|"all"|"none", comment_min_count = 10, page_size = 20 }
+function Content.prefetch_chapter_comments(client, settings, book_id, item_id, html_path, para_reviews, opts)
+    opts = opts or {}
+    local mode = opts.comment_mode
+    if not mode then
+        if settings and settings.get_cache_include_comments and not settings:get_cache_include_comments() then
+            return 0, 0
+        end
+        mode = settings and settings.get_comment_cache_mode and settings:get_comment_cache_mode() or "count"
+    end
+    if mode == "none" then return 0, 0 end
+    local min_cnt = tonumber(opts.comment_min_count)
+        or (settings and settings.get_comment_min_count and settings:get_comment_min_count()) or 10
+    local page_size = tonumber(opts.page_size) or 20
+
+    local reviews = para_reviews
+    if (not reviews or #reviews == 0) and book_id and item_id then
+        reviews = Content.load_para_reviews_index(settings, book_id, item_id)
+    end
+    if type(reviews) ~= "table" or #reviews == 0 then return 0, 0 end
+
+    local ok_sock, sock = pcall(require, "socket")
+    local sleep_fn = (ok_sock and sock and sock.sleep) or nil
+
+    local qualified, fetched = 0, 0
+    for idx, pr in ipairs(reviews) do
+        local cnt = tonumber(pr and pr.count) or 0
+        local ident = pr and pr.ident
+        local match = ident and cnt > 0 and (mode == "all" or cnt >= min_cnt)
+        if match then
+            qualified = qualified + 1
+            if Content.has_para_comment_cache(settings, book_id, item_id, idx) then
+                if html_path then
+                    Content.update_comment_tag_state(html_path, idx, cnt, "cached")
+                end
+                fetched = fetched + 1
+            elseif client and client.official_get_para_review then
+                local ok_c, pg = pcall(client.official_get_para_review, client, ident, {
+                    count = page_size,
+                    cursor = "",
+                })
+                if ok_c and type(pg) == "table" then
+                    local entry = {
+                        comments = pg.comments or {},
+                        total = math.max(tonumber(pg.total) or 0, #(pg.comments or {}), cnt),
+                        has_more = pg.has_more == true and tostring(pg.cursor or "") ~= "",
+                        cursor = tostring(pg.cursor or ""),
+                    }
+                    Content.save_para_comment_cache(settings, book_id, item_id, idx, entry)
+                    if html_path then
+                        Content.update_comment_tag_state(html_path, idx, cnt, "cached")
+                    end
+                    fetched = fetched + 1
+                end
+                if sleep_fn then pcall(sleep_fn, 0.15) end
+            end
+        end
+    end
+    return fetched, qualified
+end
+
+-- 统计某本书的本地已缓存章节与每章段评数量（供「缓存 → 按小说管理」详情页使用）
+function Content.book_cached_chapters(settings, book_id)
+    local lfs = require("libs/libkoreader-lfs")
+    local bdir = Content.book_cache_dir(settings, book_id)
+    local out = {}
+    if not H.dir_exists(bdir) then return out end
+
+    local cmt_counts = {}
+    local pdir = H.join_path(bdir, "para_comments")
+    if H.dir_exists(pdir) then
+        local ok_p, piter, pdobj = pcall(lfs.dir, pdir)
+        if ok_p and type(piter) == "function" then
+            for fn in piter, pdobj do
+                local iid = fn:match("^p_([^_]+)_%d+%.lua$")
+                if iid then cmt_counts[iid] = (cmt_counts[iid] or 0) + 1 end
+            end
+        end
+    end
+
+    local by_id = {}
+    local ok_b, biter, bdobj = pcall(lfs.dir, bdir)
+    if ok_b and type(biter) == "function" then
+        for fn in biter, bdobj do
+            local iid = fn:match("^chapter_(.+)%.html$")
+            if iid then
+                local fp = H.join_path(bdir, fn)
+                local a = lfs.attributes(fp)
+                by_id[iid] = {
+                    item_id = iid,
+                    path = fp,
+                    title = "章节 " .. iid,
+                    bytes = a and a.size or 0,
+                    comments = cmt_counts[iid] or 0,
+                }
+            end
+        end
+    end
+
+    -- 按目录顺序排列并补全章节标题
+    local catalog = Content.load_catalog_cache(settings, book_id) or {}
+    local used = {}
+    for i, ch in ipairs(catalog) do
+        local iid = tostring(ch.itemId or "")
+        if by_id[iid] then
+            by_id[iid].title = ch.title or by_id[iid].title
+            by_id[iid].orig_idx = i
+            out[#out + 1] = by_id[iid]
+            used[iid] = true
+        end
+    end
+    for iid, rec in pairs(by_id) do
+        if not used[iid] then
+            out[#out + 1] = rec
+        end
+    end
+    return out
+end
+
+function Content.clear_book_para_comments(settings, book_id)
+    local pdir = H.join_path(Content.book_cache_dir(settings, book_id), "para_comments")
+    if H.dir_exists(pdir) then
+        H.delete_dir(pdir)
+    end
+    -- 将该书已缓存章节中的实框标记恢复为虚框
+    local lfs = require("libs/libkoreader-lfs")
+    local bdir = Content.book_cache_dir(settings, book_id)
+    if H.dir_exists(bdir) then
+        local ok_b, biter, bdobj = pcall(lfs.dir, bdir)
+        if ok_b and type(biter) == "function" then
+            for fn in biter, bdobj do
+                if fn:match("^chapter_.*%.html$") then
+                    local fp = H.join_path(bdir, fn)
+                    local f = io.open(fp, "r")
+                    if f then
+                        local html = f:read("*a"); f:close()
+                        local updated, n = html:gsub('class="para%-comment cached"', 'class="para-comment"')
+                        if n > 0 then pcall(H.write_file, fp, updated) end
+                    end
+                end
+            end
+        end
+    end
+end
+
+function Content.clear_single_chapter(settings, book_id, item_id)
+    local bdir = Content.book_cache_dir(settings, book_id)
+    local iid = tostring(item_id)
+    local hp = H.join_path(bdir, "chapter_" .. iid .. ".html")
+    if H.file_exists(hp) then os.remove(hp) end
+    local prp = H.join_path(bdir, "para_reviews_" .. iid .. ".lua")
+    if H.file_exists(prp) then os.remove(prp) end
+    local pdir = H.join_path(bdir, "para_comments")
+    if H.dir_exists(pdir) then
+        local lfs = require("libs/libkoreader-lfs")
+        local ok_p, piter, pdobj = pcall(lfs.dir, pdir)
+        if ok_p and type(piter) == "function" then
+            local prefix = "p_" .. iid .. "_"
+            for fn in piter, pdobj do
+                if fn:sub(1, #prefix) == prefix then
+                    os.remove(H.join_path(pdir, fn))
+                end
+            end
+        end
+    end
+    local idx = Content.load_cache_index(settings, book_id) or {}
+    idx[iid] = nil
+    Content.save_cache_index(settings, book_id, idx)
 end
 
 function Content.save_para_comment_cache(settings, book_id, item_id, idx, payload)

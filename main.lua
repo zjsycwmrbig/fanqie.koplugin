@@ -427,6 +427,21 @@ function FanQiePlugin:onReaderReady()
             Log.error("mute end_document_action failed:", tostring(err))
         end
         pcall(function() self:_applyHoldThreshold() end)
+        -- 打开或冷启动续读老缓存章节时，自动就地升级清除下滑虚线并同步实/虚框样式
+        pcall(function()
+            local doc_file = self.ui and self.ui.document and self.ui.document.file
+            if doc_file then
+                local cmt_on = self.settings:getParaReviewEnabled() ~= false
+                local upgraded = Content.upgrade_chapter_file(doc_file, false, cmt_on, self.settings)
+                if upgraded then
+                    UIManager:nextTick(function()
+                        if self.ui and self.ui.reloadDocument then
+                            self.ui:reloadDocument(nil, true)
+                        end
+                    end)
+                end
+            end
+        end)
         -- 冷启动续读时自动恢复当前章节段评索引，确保长按标签立即可用
         pcall(function()
             local cur_reviews = _state.getCurrentParaReviews()
@@ -509,6 +524,10 @@ function FanQiePlugin:init()
     self.settings = Settings:new()
     Log.init(self.settings)
     self.client = Client:new(self.settings)
+    local ok_cq, CacheQueue = pcall(require, "fanqie.cache_queue")
+    if ok_cq and CacheQueue and CacheQueue.bindPlugin then
+        CacheQueue.bindPlugin(self)
+    end
     self.patches_ok = Patches.verifyPatched()
     -- 尽早安装补丁（含 ReaderLink 段评链接拦截），确保已打开的书也能立即生效
     if not self.patches_ok then
@@ -653,34 +672,20 @@ function FanQiePlugin:addToMainMenu(menu_items)
                         end),
                     },
                     {
-                        text = _("下载"),
-                        callback = self:safeCallback(_("下载"), function()
+                        text = _("批量缓存章节与评论"),
+                        callback = self:safeCallback(_("批量缓存"), function()
                             local book = _state.current_book or self:getCurrentBook()
                             if not book then self:showInfo(_("无书籍信息")); return end
-                            local chapters = _state.current_chapters
-                            if not chapters or #chapters == 0 then
-                                self:showBusy(_("正在获取目录..."))
-                                local client = self.client
-                                local book_id = book.book_id
-                                Async.run(function()
-                                    local b = { book_id = book_id }
-                                    return Content.fetch_catalog(client, b)
-                                end, function(ok_cat, result)
-                                    self:closeBusy()
-                                    if not ok_cat or type(result) ~= "table" or #result == 0 then
-                                        self:showInfo(_("获取目录失败"))
-                                        return
-                                    end
-                                    _state.current_chapters = result
-                                    local Download = require("fanqie.download")
-                                    Download.showOptionsDialog(self, book, result,
-                                        { current_index = _state.current_chapter_index })
-                                end, { poll_interval = 0.3, timeout = 60 })
-                                return
-                            end
-                            local Download = require("fanqie.download")
-                            Download.showOptionsDialog(self, book, chapters,
-                                { current_index = _state.current_chapter_index })
+                            local CachePanel = require("fanqie.cache_panel")
+                            local CacheQueue = require("fanqie.cache_queue")
+                            CacheQueue.bindPlugin(self)
+                            CachePanel.openBatchDialog({ plugin = self }, book, _state.current_chapters)
+                        end),
+                    },
+                    {
+                        text = _("缓存管理"),
+                        callback = self:safeCallback(_("缓存管理"), function()
+                            self:openHome("downloads")
                         end),
                     },
                     {
@@ -4352,7 +4357,7 @@ function FanQiePlugin:navigateToChapter(book, chapters, chapter_index, opts)
     end
 
     if existing_path and H.file_exists(existing_path) then
-        pcall(Content.upgrade_chapter_file, existing_path, fetch_opts.para_tap_whole == true, review_enabled)
+        pcall(Content.upgrade_chapter_file, existing_path, false, review_enabled, self.settings)
         _state.current_chapter_index = chapter_index
         _state.pre_download_triggered = false
         -- 加载段评数据到全局状态
@@ -4617,7 +4622,13 @@ function FanQiePlugin:preDownloadChapters(book, chapters, current_index)
             .. " review=" .. tostring(review_enabled))
     end
 
-    -- 顺序下载：每章在子进程执行（HTTP + 图片下载 + 落盘均在子进程），
+    local include_comments = self.settings and self.settings.get_cache_include_comments
+        and self.settings:get_cache_include_comments() or false
+    local comment_mode = include_comments and self.settings:get_comment_cache_mode() or "none"
+    local comment_min_count = self.settings and self.settings.get_comment_min_count
+        and self.settings:get_comment_min_count() or 10
+
+    -- 顺序下载：每章在子进程执行（HTTP + 图片下载 + 按策略预缓存段评 + 落盘均在子进程），
     -- 父进程 UI 线程只做轻量轮询，不再因预下载卡顿阅读。
     local function download_one(offset)
         if _state.is_downloading then
@@ -4638,44 +4649,52 @@ function FanQiePlugin:preDownloadChapters(book, chapters, current_index)
         local chapter = chapters[target_idx]
         local item_id = tostring(chapter.itemId)
 
-        local already_cached = cached_chapters[item_id] and H.file_exists(cached_chapters[item_id])
-        -- 已缓存正文直接跳过：段评数据缺失不触发重下
+        local existing_path = cached_chapters[item_id]
+        local already_cached = existing_path and H.file_exists(existing_path)
 
-        if already_cached then
+        if already_cached and comment_mode == "none" then
             Log.debug("pre-download: chapter", target_idx, "already cached")
             UIManager:scheduleIn(0, function() download_one(offset + 1) end)
             return
         end
 
-        Log.info("pre-download: starting download for chapter", target_idx)
+        Log.info("pre-download: starting chapter", target_idx, "already_cached=", tostring(already_cached), "cmt_mode=", comment_mode)
         local b = { book_id = book.book_id, title = book.title, author = book.author }
-        -- 置 is_downloading：让 onEndOfBook/navigateToChapter 感知预下载进行中，
-        -- 避免与它们重复下载同一章；on_done 中先清零再调度下一章。
         _state.is_downloading = true
         Async.run(function()
-            -- 子进程内执行：抓取正文 + 段评 + 图片下载 + 保存 HTML
-            -- skip_cache_index=true，不写共享 cache_index.lua（由父进程统一持久化）
-            local path = Content.fetch_chapter_html(client, settings, b, chapter, fetch_opts)
-            return { path = path }
+            local c = Client:new(settings)
+            local path = already_cached and existing_path or nil
+            local para_reviews = nil
+            local fetched_text = false
+            if not path then
+                local p, _ch, reviews = Content.fetch_chapter_html(c, settings, b, chapter, fetch_opts)
+                path = p
+                para_reviews = reviews
+                fetched_text = true
+            end
+            local cmt_done = 0
+            if path and comment_mode ~= "none" then
+                cmt_done = select(1, Content.prefetch_chapter_comments(c, settings, b.book_id, item_id, path, para_reviews, {
+                    comment_mode = comment_mode,
+                    comment_min_count = comment_min_count,
+                })) or 0
+            end
+            return { path = path, fetched_text = fetched_text, cmt_done = cmt_done }
         end, function(ok, result, err)
-            -- 先清零，确保调度下一章时 download_one 不会被自己卡住
             _state.is_downloading = false
             local path = type(result) == "table" and result.path or nil
             if ok and path then
                 cached_chapters[item_id] = path
-                -- 父进程统一持久化完整索引，避免与子进程争写
                 Content.save_cache_index(settings, book.book_id, cached_chapters)
-                Log.info("pre-download: completed chapter", target_idx)
+                Log.info("pre-download: completed chapter", target_idx, "cmt=", tostring(result.cmt_done))
             else
                 Log.warn("pre-download: failed chapter", target_idx, ":", err)
             end
-            -- 继续下一章：间隔 = 基础间隔 + 随机抖动，每 N 章再长休一次
-            -- （参数见 helper.next_request_delay / settings.cache.request_*）。
-            -- 失败也算「发过请求」，一并计数。
             processed = processed + 1
-            local delay = H.next_request_delay(settings, processed)
+            local delay = (ok and type(result) == "table" and not result.fetched_text and (result.cmt_done or 0) == 0)
+                and 0.1 or H.next_request_delay(settings, processed)
             UIManager:scheduleIn(delay, function() download_one(offset + 1) end)
-        end, { poll_interval = 0.2, timeout = 60 })
+        end, { poll_interval = 0.2, timeout = 120 })
     end
 
     -- Delay start so user sees the current chapter first

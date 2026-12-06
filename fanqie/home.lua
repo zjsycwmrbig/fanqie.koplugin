@@ -26,6 +26,8 @@ local lfs = require("libs/libkoreader-lfs")
 
 local ok_Async, Async = pcall(require, "fanqie.async")
 local Bookshelf = require("fanqie.bookshelf")
+local CachePanel = require("fanqie.cache_panel")
+local CacheQueue = require("fanqie.cache_queue")
 local Content = require("fanqie.content")
 local ok_CoverCache, CoverCache = pcall(require, "fanqie.cover_cache")
 local Drawer = require("fanqie.drawer")
@@ -42,7 +44,7 @@ local Screen = Device.screen
 local TABS = {
     { id = "shelf", label = "书架", icon = "book.opened" },
     { id = "store", label = "书城", icon = "appbar.pageview" },
-    { id = "downloads", label = "下载", icon = "appbar.filebrowser" },
+    { id = "downloads", label = "缓存", icon = "appbar.filebrowser" },
     { id = "settings", label = "设置", icon = "appbar.settings" },
 }
 
@@ -252,6 +254,8 @@ local Home = InputContainer:extend{
     store_offset = 0,
     store_page = 1,
     store_loading = false,
+    cache_sub = "queue",
+    cache_book = nil,
     dl_page = 1,
     reader_book = nil,
     alive = true,
@@ -265,6 +269,15 @@ function Home:init()
     self._cover_gen = 0
     self._cover_key = nil
     self._store_req = 0
+
+    CacheQueue.bindPlugin(self.plugin)
+    self._q_listener = function()
+        if not self.alive then return end
+        if self.selected_tab == "downloads" then
+            self:refresh()
+        end
+    end
+    CacheQueue.attach(self._q_listener)
 
     self.ges_events = {
         Swipe = { GestureRange:new{ ges = "swipe", range = self.dimen } },
@@ -309,6 +322,7 @@ function Home:onCloseWidget()
     self.alive = false
     self:closeDrawer()
     self._cover_gen = (self._cover_gen or 0) + 1
+    if self._q_listener then CacheQueue.detach(self._q_listener); self._q_listener = nil end
     if self.plugin and self.plugin.home == self then
         self.plugin.home = nil
     end
@@ -347,11 +361,16 @@ function Home:setTab(tab_id)
         elseif tab_id == "shelf" and self.toc_book then
             self.toc_book, self.toc_chapters = nil, nil
             self:refresh()
+        elseif tab_id == "downloads" and self.cache_book then
+            self.cache_book = nil
+            self.dl_page = 1
+            self:refresh()
         end
         return
     end
     self.selected_tab = tab_id
     if tab_id == "settings" then self.settings_route = "index" end
+    if tab_id == "downloads" then self.cache_book = nil; self.dl_page = 1 end
     self._cover_key = nil
     self:refresh()
     if tab_id == "store" and not self.store_books and not self.store_loading then
@@ -655,7 +674,7 @@ function Home:pageTitle()
             or self.settings_route == "about" and "更新与关于"
             or "设置"
     elseif self.selected_tab == "downloads" then
-        return "下载与缓存"
+        return self.cache_book and ((self.cache_book.title or "小说") .. " · 缓存") or "缓存管理"
     elseif self.selected_tab == "store" then
         if self.store_feed == "search" then
             return "搜索：" .. tostring(self.store_keyword or "")
@@ -674,6 +693,12 @@ function Home:backAction()
     if self.selected_tab == "settings" and self.settings_route ~= "index" then
         return function()
             self.settings_route = "index"
+            self:refresh()
+        end
+    elseif self.selected_tab == "downloads" and self.cache_book then
+        return function()
+            self.cache_book = nil
+            self.dl_page = 1
             self:refresh()
         end
     elseif self.selected_tab == "shelf" and self.toc_book then
@@ -726,6 +751,12 @@ function Home:drawerActions()
                 QRLogin:new(plugin.client, settings, plugin):start()
             end },
         }
+    elseif self.selected_tab == "downloads" and self.cache_book then
+        return function()
+            self.cache_book = nil
+            self.dl_page = 1
+            self:refresh()
+        end
     elseif self.selected_tab == "shelf" and self.toc_book then
         local book = self.toc_book
         local desc = settings:get_toc_desc()
@@ -736,13 +767,8 @@ function Home:drawerActions()
             { label = "书籍详情", icon = "appbar.tools", callback = function()
                 plugin:showBookDetailPage(book)
             end },
-            { label = "批量下载章节…", icon = "appbar.filebrowser", callback = function()
-                if self.toc_chapters and #self.toc_chapters > 0 then
-                    local Download = require("fanqie.download")
-                    Download.showOptionsDialog(plugin, book, self.toc_chapters, { current_index = State.current_chapter_index })
-                else
-                    UIManager:show(InfoMessage:new{ text = _("请等待目录加载完成"), timeout = 2 })
-                end
+            { label = "批量缓存章节…", icon = "appbar.filebrowser", callback = function()
+                CachePanel.openBatchDialog(self, book, self.toc_chapters)
             end },
             { label = "强制刷新目录", icon = "cre.render.reload", callback = function()
                 self:openBookToc(book, true)
@@ -789,8 +815,13 @@ function Home:drawerActions()
         }
         return acts
     elseif self.selected_tab == "downloads" then
-        return {
-            { label = "从书架选书下载…", icon = "book.opened", callback = function()
+        local acts = {}
+        if self.cache_book then
+            acts[#acts + 1] = { label = "批量缓存本书…", icon = "appbar.filebrowser", callback = function()
+                CachePanel.openBatchDialog(self, self.cache_book, nil)
+            end }
+        else
+            acts[#acts + 1] = { label = "从书架选书批量缓存…", icon = "book.opened", callback = function()
                 local books = self.shelf_books or {}
                 if #books == 0 then
                     UIManager:show(InfoMessage:new{ text = _("请先在书架加载书籍列表"), timeout = 2 })
@@ -802,36 +833,37 @@ function Home:drawerActions()
                     local b = books[i]
                     btns[#btns + 1] = {{ text = b.title, callback = function()
                         UIManager:close(dlg)
-                        plugin:_startBookDownload(b)
+                        CachePanel.openBatchDialog(self, b, nil)
                     end }}
                 end
-                dlg = ButtonDialog:new{ title = _("选择要下载的书籍"), buttons = btns }
+                dlg = ButtonDialog:new{ title = _("选择要批量缓存的小说"), buttons = btns }
                 UIManager:show(dlg)
-            end },
-            { label = "清理段评缓存", icon = "appbar.tools", callback = function()
-                UIManager:show(ConfirmBox:new{
-                    text = _("清理所有已缓存的段评数据？"),
-                    ok_text = _("清理"), cancel_text = _("取消"),
-                    ok_callback = function()
-                        Content.clear_para_comment_cache(settings)
-                        plugin._para_cache = {}
-                        UIManager:show(InfoMessage:new{ text = _("段评缓存已清理"), timeout = 2 })
-                        self:refresh()
-                    end,
-                })
-            end },
-            { label = "清空全部书籍缓存", icon = "close", callback = function()
-                UIManager:show(ConfirmBox:new{
-                    text = _("清空全部本地章节与图片缓存？"),
-                    ok_text = _("清空"), cancel_text = _("取消"),
-                    ok_callback = function()
-                        settings:clear_all_cache()
-                        UIManager:show(InfoMessage:new{ text = _("缓存已清空"), timeout = 2 })
-                        self:refresh()
-                    end,
-                })
-            end },
-        }
+            end }
+        end
+        acts[#acts + 1] = { label = "清理全部段评缓存", icon = "appbar.tools", callback = function()
+            UIManager:show(ConfirmBox:new{
+                text = _("清理所有已缓存的段评数据？"),
+                ok_text = _("清理"), cancel_text = _("取消"),
+                ok_callback = function()
+                    Content.clear_para_comment_cache(settings)
+                    plugin._para_cache = {}
+                    UIManager:show(InfoMessage:new{ text = _("段评缓存已清理"), timeout = 2 })
+                    self:refresh()
+                end,
+            })
+        end }
+        acts[#acts + 1] = { label = "清空全部书籍缓存", icon = "close", callback = function()
+            UIManager:show(ConfirmBox:new{
+                text = _("清空全部本地章节与图片缓存？"),
+                ok_text = _("清空"), cancel_text = _("取消"),
+                ok_callback = function()
+                    settings:clear_all_cache()
+                    UIManager:show(InfoMessage:new{ text = _("缓存已清空"), timeout = 2 })
+                    self:refresh()
+                end,
+            })
+        end }
+        return acts
     end
     return nil
 end
@@ -1094,140 +1126,7 @@ function Home:buildToc(sw, bh)
 end
 
 function Home:buildDownloads(sw, bh)
-    local s = UIKit.scale
-    local pad_x = s(18)
-    local width = sw - pad_x * 2
-    local settings = self.plugin.settings
-    local col = VerticalGroup:new{ align = "left", VerticalSpan:new{ width = s(8) } }
-
-    local stats = settings:get_cache_stats()
-    local summary = string.format("已缓存 %d 本书 · %d 章 · 共 %s",
-        stats.book_count or 0, stats.chapter_count or 0, fmtBytes(stats.total_size or 0))
-    col[#col + 1] = TextWidget:new{
-        text = summary,
-        face = Font:getFace("x_smallinfofont", 14),
-        fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-        max_width = width,
-    }
-    col[#col + 1] = VerticalSpan:new{ width = s(8) }
-    col[#col + 1] = UIKit.hairline(width, Blitbuffer.COLOR_LIGHT_GRAY)
-
-    -- Active download task if any
-    local task = State.download_task
-    if task and task.status == "downloading" then
-        col[#col + 1] = UIKit.SettingRow:new{
-            width = width, inset = 0, row_height = 62,
-            label = "下载中：" .. tostring(task.book_title or task.book_id),
-            value = string.format("进度 %d / %d 章", tonumber(task.current) or 0, tonumber(task.total) or 0),
-            trailing = UIKit.progressBar(tonumber(task.current) or 0, tonumber(task.total) or 1, true),
-            hide_chevron = true,
-            callback = function() self.plugin:showDownloadManager() end,
-        }
-        col[#col + 1] = UIKit.hairline(width, Blitbuffer.COLOR_LIGHT_GRAY)
-    end
-
-    -- Scan cached book directories
-    local title_map = {}
-    for _i, b in ipairs(self.shelf_books or {}) do
-        if b.book_id then title_map[tostring(b.book_id)] = b end
-    end
-    local cached_books = {}
-    local root = settings.cache_dir
-    if H.dir_exists(root) then
-        local ok_d, iter, dobj = pcall(lfs.dir, root)
-        if ok_d and type(iter) == "function" then
-            for entry in iter, dobj do
-                if entry ~= "." and entry ~= ".." and entry ~= "covers" and entry ~= "store_covers" and entry ~= "comment_images" then
-                    local bdir = H.join_path(root, entry)
-                    if lfs.attributes(bdir, "mode") == "directory" then
-                        local ch_cnt, bytes = 0, 0
-                        local ok_b, biter, bdobj = pcall(lfs.dir, bdir)
-                        if ok_b and type(biter) == "function" then
-                            for fn in biter, bdobj do
-                                if fn ~= "." and fn ~= ".." then
-                                    local fp = H.join_path(bdir, fn)
-                                    local a = lfs.attributes(fp)
-                                    if a and a.mode == "file" then
-                                        bytes = bytes + (a.size or 0)
-                                        if fn:match("^chapter_.*%.html$") then ch_cnt = ch_cnt + 1 end
-                                    end
-                                end
-                            end
-                        end
-                        if ch_cnt > 0 or bytes > 0 then
-                            local sb = title_map[entry]
-                            cached_books[#cached_books + 1] = {
-                                book_id = entry,
-                                book = sb or { book_id = entry, title = "书号 " .. entry },
-                                title = (sb and sb.title) or ("书号 " .. entry),
-                                chapters = ch_cnt,
-                                bytes = bytes,
-                            }
-                        end
-                    end
-                end
-            end
-        end
-    end
-    table.sort(cached_books, function(a, b) return a.bytes > b.bytes end)
-
-    local avail = bh - s(56) - (task and task.status == "downloading" and s(64) or 0)
-    local per = math.max(1, math.floor(avail / s(62)))
-    local total_p = math.max(1, math.ceil(#cached_books / per))
-    self.dl_page = math.max(1, math.min(self.dl_page, total_p))
-
-    if #cached_books == 0 then
-        col[#col + 1] = VerticalSpan:new{ width = s(20) }
-        col[#col + 1] = TextWidget:new{
-            text = _("本地暂无已缓存书籍。可在目录或左上角菜单发起批量下载。"),
-            face = Font:getFace("smallinfofont", 16),
-            max_width = width,
-        }
-        self.pagination = nil
-    else
-        for i = (self.dl_page - 1) * per + 1, math.min(#cached_books, self.dl_page * per) do
-            local item = cached_books[i]
-            col[#col + 1] = UIKit.SettingRow:new{
-                width = width, inset = 0, row_height = 60,
-                label = item.title,
-                value = string.format("已缓存 %d 章 · %s", item.chapters, fmtBytes(item.bytes)),
-                callback = function()
-                    local dlg
-                    dlg = ButtonDialog:new{
-                        title = item.title,
-                        buttons = {
-                            {{ text = _("打开目录"), callback = function()
-                                UIManager:close(dlg)
-                                self.selected_tab = "shelf"
-                                self:openBookToc(item.book, false)
-                            end }},
-                            {{ text = _("清理本书缓存"), callback = function()
-                                UIManager:close(dlg)
-                                settings:clear_book_cache(item.book_id)
-                                UIManager:show(InfoMessage:new{ text = _("已清理本书缓存"), timeout = 2 })
-                                self:refresh()
-                            end }},
-                            {{ text = _("取消"), callback = function() UIManager:close(dlg) end }},
-                        },
-                    }
-                    UIManager:show(dlg)
-                end,
-            }
-            col[#col + 1] = UIKit.hairline(width, Blitbuffer.COLOR_LIGHT_GRAY)
-        end
-        self.pagination = {
-            page = self.dl_page,
-            total = total_p,
-            page_size = per,
-            item_count = #cached_books,
-            go = function(n) self.dl_page = n; self:refresh() end,
-        }
-    end
-
-    return FrameContainer:new{
-        width = sw, height = bh, padding_left = pad_x, padding_right = pad_x,
-        padding_top = 0, padding_bottom = 0, bordersize = 0, background = Blitbuffer.COLOR_WHITE, col,
-    }
+    return CachePanel.build(self, sw, bh)
 end
 
 function Home:buildSettings(sw, bh)
@@ -1254,7 +1153,12 @@ function Home:buildSettings(sw, bh)
             .. (settings:get_comment_side() == "left" and "左侧栏 " or "右侧栏 ")
             .. settings:get_comment_width() .. "% · 字号" .. settings:get_comment_font_size()
         local pre = H.prefetch_count(settings)
-        local read_val = (pre > 0 and ("预下载 " .. pre .. " 章") or "预下载已关")
+        local cmt_cache_s = settings:get_cache_include_comments()
+            and (settings:get_comment_cache_mode() == "all" and "缓全部段评"
+                or ("缓≥" .. settings:get_comment_min_count() .. "评"))
+            or "仅缓正文"
+        local read_val = (pre > 0 and ("预缓存 " .. pre .. " 章") or "预缓存已关")
+            .. " · " .. cmt_cache_s
             .. " · 目录" .. (settings:get_toc_desc() and "倒序" or "正序")
         local about_val = "v" .. tostring(plugin.version or "2.16.36") .. " · 在线更新与调试日志"
 
@@ -1358,34 +1262,27 @@ function Home:buildSettings(sw, bh)
             settings:get_comment_font_size(),
             function(v) settings:set_comment_font_size(v) end)
     elseif self.settings_route == "reading" then
-        col[#col + 1] = optionRow(self, w, "后台预下载后续章节数",
-            { { 0, "关闭" }, { 1, "1 章" }, { 3, "3 章" }, { 5, "5 章" }, { 10, "10 章" } },
+        col[#col + 1] = optionRow(self, w, "后台预缓存后续章节数",
+            { { 0, "关闭" }, { 1, "1 章" }, { 2, "2 章" }, { 3, "3 章" }, { 5, "5 章" } },
             H.prefetch_count(settings),
             function(v) plugin:setPreDownloadCount(v) end)
+        col[#col + 1] = optionRow(self, w, "缓存章节时同时预缓存段评",
+            { { true, "包含段评" }, { false, "仅正文" } },
+            settings:get_cache_include_comments(),
+            function(v) settings:set_cache_include_comments(v) end)
+        col[#col + 1] = optionRow(self, w, "预缓存段评范围（包含段评时生效）",
+            { { "count", "按阈值" }, { "all", "全部有评段" } },
+            settings:get_comment_cache_mode(),
+            function(v) settings:set_comment_cache_mode(v) end)
+        col[#col + 1] = optionRow(self, w, "段评数量阈值（按阈值生效）",
+            { { 5, "≥ 5条" }, { 10, "≥ 10条" }, { 20, "≥ 20条" }, { 50, "≥ 50条" } },
+            settings:get_comment_min_count(),
+            function(v) settings:set_comment_min_count(v) end)
         local cache = settings:get("cache") or {}
         col[#col + 1] = optionRow(self, w, "下载章节插图",
             { { true, "开启" }, { false, "关闭" } },
             cache.download_book_images ~= false,
             function(v) settings:set_cache_pref("download_book_images", v) end)
-        local sync = settings:get("sync") or {}
-        col[#col + 1] = optionRow(self, w, "打开书籍时拉取云端进度",
-            { { true, "开启" }, { false, "关闭" } },
-            sync.pull_on_open ~= false,
-            function(v)
-                local sy = settings:get("sync") or {}
-                sy.pull_on_open = v
-                settings:set("sync", sy)
-                settings:flush()
-            end)
-        col[#col + 1] = optionRow(self, w, "阅读中定期上传进度（分钟）",
-            { { 0, "关闭" }, { 1, "1 分" }, { 3, "3 分" }, { 5, "5 分" }, { 10, "10 分" } },
-            tonumber(sync.upload_interval_minutes) or 3,
-            function(v)
-                local sy = settings:get("sync") or {}
-                sy.upload_interval_minutes = v
-                settings:set("sync", sy)
-                settings:flush()
-            end)
         col[#col + 1] = optionRow(self, w, "目录排序方向",
             { { false, "正序" }, { true, "倒序" } },
             settings:get_toc_desc(),
@@ -1437,75 +1334,73 @@ function Home:buildSettings(sw, bh)
 end
 
 -- =========================================================================
--- Assemble & Refresh
+-- Assemble & Refresh (exact Suwayomi OverlapGroup + BottomContainer layout)
 -- =========================================================================
 function Home:refresh()
-    local sw, sh = Screen:getWidth(), Screen:getHeight()
-    local tab_h = UIKit.tabBarHeight()
-    local main_h = sh - tab_h
-    local hdr_h = UIKit.headerHeight()
-    local pager_h = UIKit.pagerHeight()
-
-    self.drawer_top = hdr_h
-    self.drawer_height = main_h - hdr_h
+    if not self.alive then return end
+    local screen = Screen:getSize()
+    local tab_bar = UIKit.tabBar{
+        width = screen.w,
+        items = TABS,
+        active = self.selected_tab,
+        on_select = function(id) self:setTab(id) end,
+    }
+    local tab_h = tab_bar:getSize().h
+    local main_h = screen.h - tab_h
 
     local acts = self:drawerActions()
     local header = UIKit.header{
-        width = sw,
+        width = screen.w,
         title = self:pageTitle(),
         on_back = self:backAction(),
         on_menu = (acts and #acts > 0) and function() self:openDrawer() end or nil,
         on_close = function() self:closeSelf() end,
     }
+    local hdr_h = header:getSize().h
+    self.drawer_top = hdr_h
+    self.drawer_height = main_h - hdr_h
 
-    local has_pager_slot = (self.selected_tab == "shelf")
-        or (self.selected_tab == "store")
-        or (self.selected_tab == "downloads")
-    local body_h = main_h - hdr_h - (has_pager_slot and pager_h or 0)
+    local has_pager = self.selected_tab ~= "settings"
+    local pager_h = has_pager and UIKit.pagerHeight() or 0
+    local body_h = main_h - hdr_h - pager_h
+    self.pagination = nil
 
     local body
     if self.selected_tab == "settings" then
-        body = self:buildSettings(sw, body_h)
+        body = self:buildSettings(screen.w, body_h)
     elseif self.selected_tab == "downloads" then
-        body = self:buildDownloads(sw, body_h)
+        body = self:buildDownloads(screen.w, body_h)
     elseif self.selected_tab == "store" then
-        body = self:buildStore(sw, body_h)
+        body = self:buildStore(screen.w, body_h)
     elseif self.toc_book then
-        body = self:buildToc(sw, body_h)
+        body = self:buildToc(screen.w, body_h)
     else
-        body = self:buildShelf(sw, body_h)
+        body = self:buildShelf(screen.w, body_h)
     end
 
-    local main_col = VerticalGroup:new{ align = "left", header, body }
-    if has_pager_slot then
-        if self.pagination then
-            main_col[#main_col + 1] = UIKit.pager(self, sw, self.pagination)
-        else
-            main_col[#main_col + 1] = VerticalSpan:new{ width = pager_h }
-        end
+    local nav = VerticalGroup:new{ align = "center" }
+    if has_pager then
+        nav[#nav + 1] = UIKit.pager(self, screen.w, self.pagination or { page = 1, total = 1, go = function() end })
     end
+    nav[#nav + 1] = tab_bar
 
-    local tabbar = UIKit.tabBar{
-        width = sw,
-        items = TABS,
-        active = self.selected_tab,
-        on_select = function(id) self:setTab(id) end,
+    local main_frame = FrameContainer:new{
+        width = screen.w, height = main_h, padding = 0, margin = 0, bordersize = 0,
+        background = Blitbuffer.COLOR_WHITE,
+        VerticalGroup:new{ align = "left", header, body },
+    }
+    local root = FrameContainer:new{
+        width = screen.w, height = screen.h, padding = 0, margin = 0, bordersize = 0,
+        background = Blitbuffer.COLOR_WHITE,
+        OverlapGroup:new{
+            dimen = screen,
+            main_frame,
+            BottomContainer:new{ dimen = screen, nav },
+        },
     }
 
     local old = self[1]
-    self[1] = FrameContainer:new{
-        width = sw,
-        height = sh,
-        padding = 0,
-        margin = 0,
-        bordersize = 0,
-        background = Blitbuffer.COLOR_WHITE,
-        VerticalGroup:new{
-            align = "left",
-            main_col,
-            BottomContainer:new{ dimen = Geom:new{ w = sw, h = tab_h }, tabbar },
-        },
-    }
+    self[1] = root
     if old then old:free(true) end
     UIManager:setDirty(self, "ui")
 end
