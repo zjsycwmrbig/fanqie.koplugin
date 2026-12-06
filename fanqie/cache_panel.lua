@@ -335,7 +335,8 @@ local function scanCachedBooks(home)
                                             for pfn in piter, pdobj do
                                                 if pfn:match("%.lua$") then
                                                     cmt_cnt = cmt_cnt + 1
-                                                    local pa = lfs.attributes(H.join_path(fp, pfn))
+                                                    local pfp = H.join_path(fp, pfn)
+                                                    local pa = lfs.attributes(pfp)
                                                     if pa then bytes = bytes + (pa.size or 0) end
                                                 end
                                             end

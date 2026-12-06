@@ -2144,7 +2144,8 @@ end
 
 function Content.para_comment_cache_path(settings, book_id, item_id, idx)
     local dir = Content.para_comment_cache_dir(settings, book_id)
-    return H.join_path(dir, string.format("p_%s_%d.lua", tostring(item_id), tonumber(idx) or 0))
+    local p = H.join_path(dir, string.format("p_%s_%d.lua", tostring(item_id), tonumber(idx) or 0))
+    return p
 end
 
 function Content.has_para_comment_cache(settings, book_id, item_id, idx)
@@ -2328,7 +2329,8 @@ function Content.clear_single_chapter(settings, book_id, item_id)
             local prefix = "p_" .. iid .. "_"
             for fn in piter, pdobj do
                 if fn:sub(1, #prefix) == prefix then
-                    os.remove(H.join_path(pdir, fn))
+                    local pfp = H.join_path(pdir, fn)
+                    os.remove(pfp)
                 end
             end
         end

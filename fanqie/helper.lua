@@ -44,7 +44,7 @@ M.join_path = function(...)
             path = path .. "/" .. p
         end
     end
-    return path:gsub("/+", "/")
+    return (path:gsub("/+", "/"))
 end
 
 M.get_cache_path = function(book_id)
