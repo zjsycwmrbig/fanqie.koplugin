@@ -1798,31 +1798,13 @@ function Content.save_chapter_html(settings, book, chapter, xhtml, assets, css)
     local path = dir .. "/" .. "chapter_" .. item_id .. ".html"
     local title = chapter.title or book.title or "FanQie"
 
-    -- 1. Write downloaded image assets to actual files on disk (relative-path fallback for crengine)
-    --    href in assets is "images/img_001.png"; relative to dir this resolves correctly.
-    local href_to_rel = {}
-    if assets and #assets > 0 then
-        H.make_dir(images_dir)
-        for _, a in ipairs(assets) do
-            local file_href = a.href  -- "images/img_001.png"
-            local abs_path = dir .. "/" .. file_href
-            local ok_write, err_write = pcall(function()
-                H.write_file(abs_path, a.data)
-            end)
-            if not ok_write then
-                if logger then logger.warn("failed to save image file:", abs_path, tostring(err_write)) end
-            end
-            href_to_rel[a.href] = file_href
-            href_to_rel["../" .. a.href] = file_href
-        end
-    end
-
-    -- 2. Build href -> base64 data URI map (primary strategy, single-file embedding)
+    -- 1. Build href -> base64 data URI map (single-file embedding; do NOT duplicate raw files to images/ on disk)
     local href_to_data = {}
     if assets and #assets > 0 then
         for _, a in ipairs(assets) do
-            href_to_data[a.href] = "data:" .. a.media_type .. ";base64," .. base64_encode(a.data)
-            href_to_data["../" .. a.href] = "data:" .. a.media_type .. ";base64," .. base64_encode(a.data)
+            local uri = "data:" .. a.media_type .. ";base64," .. base64_encode(a.data)
+            href_to_data[a.href] = uri
+            href_to_data["../" .. a.href] = uri
         end
     end
 
@@ -2142,29 +2124,115 @@ function Content.para_comment_cache_dir(settings, book_id)
     return dir
 end
 
-function Content.para_comment_cache_path(settings, book_id, item_id, idx)
-    local dir = Content.para_comment_cache_dir(settings, book_id)
+-- 每章打包为单个紧凑文件 c_<item_id>.lua（大幅减少 FAT32 小文件簇浪费与磁盘占用）
+local function chapter_comment_pack_path(settings, book_id, item_id, create_dir)
+    local dir = create_dir
+        and Content.para_comment_cache_dir(settings, book_id)
+        or H.join_path(Content.book_cache_dir(settings, book_id), "para_comments")
+    local p = H.join_path(dir, "c_" .. tostring(item_id) .. ".lua")
+    return p
+end
+
+local function legacy_para_comment_path(settings, book_id, item_id, idx)
+    local dir = H.join_path(Content.book_cache_dir(settings, book_id), "para_comments")
     local p = H.join_path(dir, string.format("p_%s_%d.lua", tostring(item_id), tonumber(idx) or 0))
     return p
 end
 
+local function load_chapter_comment_pack(settings, book_id, item_id)
+    local p = chapter_comment_pack_path(settings, book_id, item_id, false)
+    if not H.file_exists(p) then return nil end
+    local ok, tbl = pcall(dofile, p)
+    if ok and type(tbl) == "table" then return tbl end
+    return nil
+end
+
+local function unpack_para_record(rec)
+    if type(rec) ~= "table" then return nil end
+    -- 已是展开格式（老文件）
+    if type(rec.comments) == "table" then return rec end
+    -- 新紧凑格式：{ n=total, m=has_more, c=cursor, items={ {u,t,l,a,id}, ... } }
+    local out = {}
+    for _i, it in ipairs(rec.items or {}) do
+        out[#out + 1] = {
+            comment_id = it.id,
+            user_name = it.u or "匿名",
+            text = it.t or "",
+            digg_count = tonumber(it.l) or 0,
+            titles = it.a and { "作者" } or nil,
+        }
+    end
+    return {
+        total = tonumber(rec.n) or #out,
+        has_more = rec.m == true,
+        cursor = tostring(rec.c or ""),
+        comments = out,
+    }
+end
+
+local function pack_para_record(payload)
+    local items = {}
+    for _i, c in ipairs(payload.comments or {}) do
+        local is_author = false
+        if type(c.titles) == "table" then
+            for _j, t in ipairs(c.titles) do
+                if tostring(t or ""):match("^%s*作者%s*$") then is_author = true; break end
+            end
+        end
+        local row = {
+            u = tostring(c.user_name or c.username or "匿名"),
+            t = tostring(c.text or ""),
+            l = tonumber(c.digg_count or c.like_count) or 0,
+        }
+        if is_author then row.a = true end
+        if c.comment_id then row.id = tostring(c.comment_id) end
+        items[#items + 1] = row
+    end
+    local rec = {
+        n = tonumber(payload.total) or #items,
+        items = items,
+    }
+    if payload.has_more == true and tostring(payload.cursor or "") ~= "" then
+        rec.m = true
+        rec.c = tostring(payload.cursor)
+    end
+    return rec
+end
+
 function Content.has_para_comment_cache(settings, book_id, item_id, idx)
     if not (settings and book_id and item_id and idx) then return false end
-    local dir = H.join_path(Content.book_cache_dir(settings, book_id), "para_comments")
-    local path = H.join_path(dir, string.format("p_%s_%d.lua", tostring(item_id), tonumber(idx) or 0))
-    return H.file_exists(path)
+    local pack = load_chapter_comment_pack(settings, book_id, item_id)
+    if pack and pack[tonumber(idx)] ~= nil then return true end
+    return H.file_exists(legacy_para_comment_path(settings, book_id, item_id, idx))
 end
 
 function Content.load_para_comment_cache(settings, book_id, item_id, idx)
     if not (settings and book_id and item_id and idx) then return nil end
-    local dir = H.join_path(Content.book_cache_dir(settings, book_id), "para_comments")
-    local path = H.join_path(dir, string.format("p_%s_%d.lua", tostring(item_id), tonumber(idx) or 0))
-    if not H.file_exists(path) then return nil end
-    local ok, data = pcall(dofile, path)
-    if ok and type(data) == "table" and type(data.comments) == "table" then
-        return data
+    local pack = load_chapter_comment_pack(settings, book_id, item_id)
+    if pack and pack[tonumber(idx)] then
+        return unpack_para_record(pack[tonumber(idx)])
+    end
+    local legacy_p = legacy_para_comment_path(settings, book_id, item_id, idx)
+    if H.file_exists(legacy_p) then
+        local ok, data = pcall(dofile, legacy_p)
+        if ok and type(data) == "table" and type(data.comments) == "table" then
+            return data
+        end
     end
     return nil
+end
+
+function Content.save_para_comment_cache(settings, book_id, item_id, idx, payload)
+    if not (settings and book_id and item_id and idx and type(payload) == "table") then return false end
+    local pack = load_chapter_comment_pack(settings, book_id, item_id) or {}
+    pack[tonumber(idx)] = pack_para_record(payload)
+    local p = chapter_comment_pack_path(settings, book_id, item_id, true)
+    local ok = pcall(H.write_file, p, "return " .. serialize_lua_val(pack))
+    if ok then
+        local lp = legacy_para_comment_path(settings, book_id, item_id, idx)
+        if H.file_exists(lp) then os.remove(lp) end
+    end
+    return ok
 end
 
 -- 按策略预缓存某一章的段评，并原地把已缓存标签更新为实线框（"cached"）。
@@ -2243,8 +2311,19 @@ function Content.book_cached_chapters(settings, book_id)
         local ok_p, piter, pdobj = pcall(lfs.dir, pdir)
         if ok_p and type(piter) == "function" then
             for fn in piter, pdobj do
-                local iid = fn:match("^p_([^_]+)_%d+%.lua$")
-                if iid then cmt_counts[iid] = (cmt_counts[iid] or 0) + 1 end
+                local ciid = fn:match("^c_(.+)%.lua$")
+                if ciid then
+                    local pfp = H.join_path(pdir, fn)
+                    local ok_d, tbl = pcall(dofile, pfp)
+                    if ok_d and type(tbl) == "table" then
+                        local n = 0
+                        for _k in pairs(tbl) do n = n + 1 end
+                        cmt_counts[ciid] = (cmt_counts[ciid] or 0) + n
+                    end
+                else
+                    local iid = fn:match("^p_([^_]+)_%d+%.lua$")
+                    if iid then cmt_counts[iid] = (cmt_counts[iid] or 0) + 1 end
+                end
             end
         end
     end
@@ -2323,6 +2402,8 @@ function Content.clear_single_chapter(settings, book_id, item_id)
     if H.file_exists(prp) then os.remove(prp) end
     local pdir = H.join_path(bdir, "para_comments")
     if H.dir_exists(pdir) then
+        local pack_p = H.join_path(pdir, "c_" .. iid .. ".lua")
+        if H.file_exists(pack_p) then os.remove(pack_p) end
         local lfs = require("libs/libkoreader-lfs")
         local ok_p, piter, pdobj = pcall(lfs.dir, pdir)
         if ok_p and type(piter) == "function" then
@@ -2340,31 +2421,6 @@ function Content.clear_single_chapter(settings, book_id, item_id)
     Content.save_cache_index(settings, book_id, idx)
 end
 
-function Content.save_para_comment_cache(settings, book_id, item_id, idx, payload)
-    if not (settings and book_id and item_id and idx and type(payload) == "table") then return false end
-    local path = Content.para_comment_cache_path(settings, book_id, item_id, idx)
-    local compact = {}
-    for _i, c in ipairs(payload.comments or {}) do
-        compact[#compact + 1] = {
-            comment_id = c.comment_id and tostring(c.comment_id) or nil,
-            user_name = tostring(c.user_name or c.username or "匿名"),
-            text = tostring(c.text or ""),
-            digg_count = tonumber(c.digg_count or c.like_count) or 0,
-            reply_count = tonumber(c.reply_count) or 0,
-            create_time = c.create_time,
-            titles = type(c.titles) == "table" and c.titles or nil,
-        }
-    end
-    local record = {
-        updated_at = os.time(),
-        total = tonumber(payload.total) or #compact,
-        has_more = payload.has_more == true,
-        cursor = tostring(payload.cursor or ""),
-        comments = compact,
-    }
-    return pcall(H.write_file, path, "return " .. serialize_lua_val(record))
-end
-
 function Content.clear_para_comment_cache(settings)
     local lfs = require("libs/libkoreader-lfs")
     local root = settings and settings.cache_dir
@@ -2375,7 +2431,8 @@ function Content.clear_para_comment_cache(settings)
         pcall(function()
             for entry in iter, dobj do
                 if entry ~= "." and entry ~= ".." then
-                    local pdir = H.join_path(H.join_path(root, entry), "para_comments")
+                    local bdir = H.join_path(root, entry)
+                    local pdir = H.join_path(bdir, "para_comments")
                     if lfs.attributes(pdir, "mode") == "directory" then
                         H.delete_dir(pdir)
                         removed = removed + 1
@@ -2385,6 +2442,160 @@ function Content.clear_para_comment_cache(settings)
         end)
     end
     return removed
+end
+
+-- 一键缓存瘦身：
+-- 1) 删除旧版遗留的冗余 <book_id>/images/ 目录（图片已内嵌在 HTML 中，磁盘目录纯属重复占用）
+-- 2) 将零散单段 p_<item>_<idx>.lua 合并压缩为按章单文件 c_<item>.lua
+-- 3) 清理残留 ._dlbeat 心跳临时文件与旧段评图片目录 comment_images/
+function Content.optimize_cache(settings)
+    local lfs = require("libs/libkoreader-lfs")
+    local root = settings and settings.cache_dir
+    local res = { freed_bytes = 0, removed_img_dirs = 0, compacted_comments = 0 }
+    if not (H.is_str(root) and H.dir_exists(root)) then return res end
+
+    local function dirBytes(d)
+        local total = 0
+        local ok_i, it, obj = pcall(lfs.dir, d)
+        if ok_i and type(it) == "function" then
+            for fn in it, obj do
+                if fn ~= "." and fn ~= ".." then
+                    local fp = H.join_path(d, fn)
+                    local a = lfs.attributes(fp)
+                    if a and a.mode == "file" then
+                        total = total + (a.size or 0)
+                    elseif a and a.mode == "directory" then
+                        total = total + dirBytes(fp)
+                    end
+                end
+            end
+        end
+        return total
+    end
+
+    -- 清理不再使用的 comment_images/
+    local ci_dir = H.join_path(root, "comment_images")
+    if lfs.attributes(ci_dir, "mode") == "directory" then
+        res.freed_bytes = res.freed_bytes + dirBytes(ci_dir)
+        H.delete_dir(ci_dir)
+    end
+
+    local ok_top, iter, dobj = pcall(lfs.dir, root)
+    if ok_top and type(iter) == "function" then
+        pcall(function()
+            for entry in iter, dobj do
+                if entry ~= "." and entry ~= ".." and entry ~= "covers" and entry ~= "store_covers" then
+                    local bdir = H.join_path(root, entry)
+                    if lfs.attributes(bdir, "mode") == "directory" then
+                        -- 1. 删除冗余 images/
+                        local idir = H.join_path(bdir, "images")
+                        if lfs.attributes(idir, "mode") == "directory" then
+                            res.freed_bytes = res.freed_bytes + dirBytes(idir)
+                            H.delete_dir(idir)
+                            res.removed_img_dirs = res.removed_img_dirs + 1
+                        end
+                        -- 2. 删除残留 ._dlbeat
+                        local beat = H.join_path(bdir, "._dlbeat")
+                        if H.file_exists(beat) then os.remove(beat) end
+                        -- 3. 合并旧 p_<item>_<idx>.lua 到按章紧凑包 c_<item>.lua
+                        local pdir = H.join_path(bdir, "para_comments")
+                        if lfs.attributes(pdir, "mode") == "directory" then
+                            local legacy = {}
+                            local ok_p, pit, pobj = pcall(lfs.dir, pdir)
+                            if ok_p and type(pit) == "function" then
+                                for fn in pit, pobj do
+                                    local iid, idx_s = fn:match("^p_([^_]+)_(%d+)%.lua$")
+                                    if iid and idx_s then
+                                        legacy[iid] = legacy[iid] or {}
+                                        legacy[iid][#legacy[iid] + 1] = { fn = fn, idx = tonumber(idx_s) }
+                                    end
+                                end
+                            end
+                            for iid, list in pairs(legacy) do
+                                local pack = load_chapter_comment_pack(settings, entry, iid) or {}
+                                local before_b = 0
+                                for _i, item in ipairs(list) do
+                                    local fp = H.join_path(pdir, item.fn)
+                                    local a = lfs.attributes(fp)
+                                    before_b = before_b + (a and a.size or 0)
+                                    local ok_l, data = pcall(dofile, fp)
+                                    if ok_l and type(data) == "table" and type(data.comments) == "table" then
+                                        pack[item.idx] = pack_para_record(data)
+                                        res.compacted_comments = res.compacted_comments + 1
+                                    end
+                                    os.remove(fp)
+                                end
+                                local pack_p = chapter_comment_pack_path(settings, entry, iid, true)
+                                local old_pa = lfs.attributes(pack_p)
+                                local old_pb = old_pa and old_pa.size or 0
+                                pcall(H.write_file, pack_p, "return " .. serialize_lua_val(pack))
+                                local new_pa = lfs.attributes(pack_p)
+                                local new_pb = new_pa and new_pa.size or 0
+                                local diff = (before_b + old_pb) - new_pb
+                                if diff > 0 then res.freed_bytes = res.freed_bytes + diff end
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+    return res
+end
+
+-- 移除单个书目录（或全部书）章节 HTML 内的 base64 大图，仅保留纯文字与段评标签
+function Content.strip_book_embedded_images(settings, book_id)
+    local lfs = require("libs/libkoreader-lfs")
+    local bdir = Content.book_cache_dir(settings, book_id)
+    local freed, files = 0, 0
+    if not H.dir_exists(bdir) then return 0, 0 end
+    local ok_b, it, obj = pcall(lfs.dir, bdir)
+    if ok_b and type(it) == "function" then
+        for fn in it, obj do
+            if fn:match("^chapter_.*%.html$") then
+                local fp = H.join_path(bdir, fn)
+                local a = lfs.attributes(fp)
+                local old_sz = a and a.size or 0
+                if old_sz > 60 * 1024 then
+                    local f = io.open(fp, "r")
+                    if f then
+                        local html = f:read("*a"); f:close()
+                        if html:find("data:image/", 1, true) then
+                            local stripped, n = html:gsub('<[iI][mM][gG][^>]*src%s*=%s*["\']data:image/[^"\']*["\'][^>]*/?>', "")
+                            if n > 0 and #stripped < #html then
+                                if pcall(H.write_file, fp, stripped) then
+                                    freed = freed + (#html - #stripped)
+                                    files = files + 1
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return freed, files
+end
+
+function Content.strip_all_embedded_images(settings)
+    local lfs = require("libs/libkoreader-lfs")
+    local root = settings and settings.cache_dir
+    local freed, files = 0, 0
+    if not (H.is_str(root) and H.dir_exists(root)) then return 0, 0 end
+    local ok_top, iter, dobj = pcall(lfs.dir, root)
+    if ok_top and type(iter) == "function" then
+        for entry in iter, dobj do
+            if entry ~= "." and entry ~= ".." and entry ~= "covers" and entry ~= "store_covers" and entry ~= "comment_images" then
+                local bdir = H.join_path(root, entry)
+                if lfs.attributes(bdir, "mode") == "directory" then
+                    local f, c = Content.strip_book_embedded_images(settings, entry)
+                    freed = freed + f
+                    files = files + c
+                end
+            end
+        end
+    end
+    return freed, files
 end
 
 return Content

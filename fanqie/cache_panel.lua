@@ -333,7 +333,15 @@ local function scanCachedBooks(home)
                                         local ok_p, piter, pdobj = pcall(lfs.dir, fp)
                                         if ok_p and type(piter) == "function" then
                                             for pfn in piter, pdobj do
-                                                if pfn:match("%.lua$") then
+                                                if pfn:match("^c_.*%.lua$") then
+                                                    local pfp = H.join_path(fp, pfn)
+                                                    local pa = lfs.attributes(pfp)
+                                                    if pa then bytes = bytes + (pa.size or 0) end
+                                                    local ok_d, tbl = pcall(dofile, pfp)
+                                                    if ok_d and type(tbl) == "table" then
+                                                        for _k in pairs(tbl) do cmt_cnt = cmt_cnt + 1 end
+                                                    end
+                                                elseif pfn:match("^p_.*%.lua$") then
                                                     cmt_cnt = cmt_cnt + 1
                                                     local pfp = H.join_path(fp, pfn)
                                                     local pa = lfs.attributes(pfp)

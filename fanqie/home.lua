@@ -751,12 +751,6 @@ function Home:drawerActions()
                 QRLogin:new(plugin.client, settings, plugin):start()
             end },
         }
-    elseif self.selected_tab == "downloads" and self.cache_book then
-        return function()
-            self.cache_book = nil
-            self.dl_page = 1
-            self:refresh()
-        end
     elseif self.selected_tab == "shelf" and self.toc_book then
         local book = self.toc_book
         local desc = settings:get_toc_desc()
@@ -840,6 +834,29 @@ function Home:drawerActions()
                 UIManager:show(dlg)
             end }
         end
+        acts[#acts + 1] = { label = "一键缓存瘦身（清冗余图/压缩评论）", icon = "appbar.tools", callback = function()
+            local res = Content.optimize_cache(settings)
+            UIManager:show(InfoMessage:new{
+                text = string.format("缓存瘦身完成：释放约 %s（清理冗余图目录 %d 个，合并评论 %d 段）",
+                    fmtBytes(res.freed_bytes or 0), res.removed_img_dirs or 0, res.compacted_comments or 0),
+                timeout = 3.5,
+            })
+            self:refresh()
+        end }
+        acts[#acts + 1] = { label = "清理所有小说正文内嵌大图", icon = "appbar.pageview", callback = function()
+            UIManager:show(ConfirmBox:new{
+                text = _("移除已缓存小说章节中的 base64 内嵌大图？（保留全部文字与段评，可大幅释放空间）"),
+                ok_text = _("清理大图"), cancel_text = _("取消"),
+                ok_callback = function()
+                    local freed, files = Content.strip_all_embedded_images(settings)
+                    UIManager:show(InfoMessage:new{
+                        text = string.format("已精简 %d 个章节文件，释放约 %s", files or 0, fmtBytes(freed or 0)),
+                        timeout = 3.5,
+                    })
+                    self:refresh()
+                end,
+            })
+        end }
         acts[#acts + 1] = { label = "清理全部段评缓存", icon = "appbar.tools", callback = function()
             UIManager:show(ConfirmBox:new{
                 text = _("清理所有已缓存的段评数据？"),
