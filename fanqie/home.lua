@@ -134,11 +134,13 @@ local function hasValidCover(path)
     return a ~= nil and a.mode == "file" and (a.size or 0) > 200
 end
 
--- Compact Suwayomi-style BookTile (0 radius, 1px black border, 0.71 poster ratio, corner badges, tap + hold).
+-- Compact Suwayomi-style BookTile (0 radius, 1px black border, high cover ratio, corner badges, strict bounds).
 local BookTile = InputContainer:extend{
     book = nil,
     cover_path = nil,
     width = 200,
+    height = nil,
+    poster_w = nil,
     poster_h = 200,
     sub_text = nil,
     badge_right = nil,
@@ -150,19 +152,20 @@ local BookTile = InputContainer:extend{
 function BookTile:init()
     local s = UIKit.scale
     local b = self.book
-    local pw = math.min(self.width - s(6), math.floor(self.poster_h * 0.71))
+    local pw = self.poster_w or math.min(self.width - 2, math.floor(self.poster_h * 0.71))
+    local ph = self.poster_h
     local cover
     if hasValidCover(self.cover_path) then
         cover = ImageWidget:new{
             original_in_nightmode = true,
             file = self.cover_path,
-            width = pw, height = self.poster_h, scale_factor = 0,
+            width = pw, height = ph, scale_factor = 0,
             file_do_cache = true,
         }
     else
-        cover = UIKit.icon("book.opened", 34)
+        cover = UIKit.icon("book.opened", 36)
     end
-    local poster = CenterContainer:new{ dimen = Geom:new{ w = pw, h = self.poster_h }, cover }
+    local poster = CenterContainer:new{ dimen = Geom:new{ w = pw, h = ph }, cover }
 
     if self.badge_right or self.badge_bottom then
         local pad = s(3)
@@ -170,7 +173,7 @@ function BookTile:init()
             return FrameContainer:new{
                 bordersize = 1, padding = pad, padding_top = 0, padding_bottom = 0,
                 background = Blitbuffer.COLOR_WHITE,
-                TextWidget:new{ text = txt, face = Font:getFace("smallinfofontbold", 12), max_width = pw - s(8) },
+                TextWidget:new{ text = txt, face = Font:getFace("smallinfofontbold", 12), max_width = math.max(s(24), pw - s(6)) },
             }
         end
         local layers = { dimen = poster.dimen, allow_mirroring = false, poster }
@@ -181,7 +184,7 @@ function BookTile:init()
         end
         if self.badge_bottom then
             local vb = mkBadge(self.badge_bottom)
-            vb.overlap_offset = { 0, self.poster_h - vb:getSize().h }
+            vb.overlap_offset = { 0, ph - vb:getSize().h }
             layers[#layers + 1] = vb
         end
         poster = OverlapGroup:new(layers)
@@ -190,25 +193,93 @@ function BookTile:init()
     local body = VerticalGroup:new{
         align = "center",
         FrameContainer:new{ padding = 0, margin = 0, bordersize = 1, poster },
-        VerticalSpan:new{ width = s(3) },
+        VerticalSpan:new{ width = s(2) },
         TextWidget:new{
             text = b and b.title or "",
             face = Font:getFace("smallinfofont", 15),
-            max_width = self.width - s(6),
+            max_width = math.max(s(40), self.width - s(4)),
         },
         TextWidget:new{
             text = self.sub_text or "",
             face = Font:getFace("x_smallinfofont", 12),
             fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-            max_width = self.width - s(6),
+            max_width = math.max(s(40), self.width - s(4)),
         },
     }
-    self.dimen = Geom:new{ w = self.width, h = body:getSize().h + s(6) }
+    local box_h = self.height or (body:getSize().h + s(2))
+    self.dimen = Geom:new{ w = self.width, h = box_h }
     self[1] = CenterContainer:new{ dimen = self.dimen, body }
     self.ges_events = { Tap = { GestureRange:new{ ges = "tap", range = self.dimen } } }
     if self.on_hold then
         self.ges_events.Hold = { GestureRange:new{ ges = "hold", range = self.dimen } }
     end
+end
+
+-- Measure exact caption block height (title + subtitle + spacing + 1px cover borders) so grid NEVER overflows.
+local function measureTileCaptionHeight()
+    local s = UIKit.scale
+    local t1 = TextWidget:new{ text = "测", face = Font:getFace("smallinfofont", 15) }
+    local t2 = TextWidget:new{ text = "测", face = Font:getFace("x_smallinfofont", 12) }
+    local h = 2 + s(2) + t1:getSize().h + t2:getSize().h + s(2)
+    t1:free(true)
+    t2:free(true)
+    return h
+end
+
+-- Auto-select (cols, rows) by screen width & available height to maximize cover area ratio with zero overflow.
+local function computeOptimalGrid(width, avail, caption_h)
+    local s = UIKit.scale
+    local gap_x = s(8)
+    local gap_y = s(6)
+    local ratio = 0.71
+    local min_tile_w = s(120)
+    local max_tile_w = s(215)
+    local max_cols = math.max(2, math.min(6, math.floor((width + gap_x) / (min_tile_w + gap_x))))
+    local min_cols = math.max(2, math.min(max_cols, math.ceil((width + gap_x) / (max_tile_w + gap_x))))
+
+    local best = nil
+    for cols = min_cols, max_cols do
+        local tile_w = math.floor((width - gap_x * (cols - 1)) / cols)
+        local max_pw = math.max(s(40), tile_w - 2)
+        local ideal_ph = math.floor(max_pw / ratio)
+        local ideal_rows = math.max(1, math.floor((avail + gap_y) / (ideal_ph + caption_h + gap_y) + 0.5))
+        for rows = math.max(1, ideal_rows - 1), ideal_rows + 1 do
+            local tile_h = math.floor((avail - gap_y * (rows - 1)) / rows)
+            local max_ph = tile_h - caption_h
+            if max_ph >= s(72) then
+                local pw = math.min(max_pw, math.floor(max_ph * ratio))
+                local ph = math.min(max_ph, math.floor(pw / ratio))
+                if pw >= s(52) and ph >= s(72) and (rows * tile_h + (rows - 1) * gap_y <= avail) then
+                    local coverage = (cols * rows * pw * ph) / math.max(1, width * avail)
+                    local fill_w = pw / math.max(1, max_pw)
+                    local score = coverage + 0.05 * fill_w
+                    if not best or score > best.score then
+                        best = {
+                            cols = cols,
+                            rows = rows,
+                            tile_w = tile_w,
+                            tile_h = tile_h,
+                            pw = pw,
+                            ph = ph,
+                            gap_x = gap_x,
+                            gap_y = gap_y,
+                            score = score,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    if best then return best end
+    -- Safe fallback for tiny viewports
+    local cols = 2
+    local rows = 2
+    local tile_w = math.max(s(60), math.floor((width - gap_x) / cols))
+    local tile_h = math.max(caption_h + s(60), math.floor((avail - gap_y) / rows))
+    local max_ph = math.max(s(60), tile_h - caption_h)
+    local pw = math.min(tile_w - 2, math.floor(max_ph * ratio))
+    local ph = math.min(max_ph, math.floor(pw / ratio))
+    return { cols = cols, rows = rows, tile_w = tile_w, tile_h = tile_h, pw = pw, ph = ph, gap_x = gap_x, gap_y = gap_y }
 end
 function BookTile:onTap() if self.book and self.on_select then self.on_select(self.book) end; return true end
 function BookTile:onHold() if self.book and self.on_hold then self.on_hold(self.book) end; return true end
@@ -578,10 +649,17 @@ end
 
 function Home:currentChapterItemId(book)
     if not book then return nil end
-    if State.current_book and tostring(State.current_book.book_id) == tostring(book.book_id)
+    local bid = tostring(book.book_id or "")
+    local doc_path = State.current_document_path
+    local reading_this = doc_path and State.book_id_from_path and tostring(State.book_id_from_path(doc_path)) == bid
+    if (reading_this or (State.current_book and tostring(State.current_book.book_id) == bid))
             and State.current_chapters and State.current_chapter_index then
         local ch = State.current_chapters[State.current_chapter_index]
         if ch and ch.itemId then return tostring(ch.itemId) end
+    end
+    local lp = State.getLocalProgress and State.getLocalProgress(bid) or nil
+    if lp and lp.item_id and tostring(lp.item_id) ~= "" then
+        return tostring(lp.item_id)
     end
     if book.item_id and tostring(book.item_id) ~= "" then
         return tostring(book.item_id)
@@ -890,10 +968,12 @@ end
 -- =========================================================================
 function Home:buildBookCollection(sw, bh, opts)
     local s = UIKit.scale
-    local inset = s(14)
+    local inset = s(10)
     local width = sw - inset * 2
     local settings = self.plugin.settings
-    local col = VerticalGroup:new{ align = "left", VerticalSpan:new{ width = s(6) } }
+    local top_pad = s(4)
+    local note_gap = s(4)
+    local col = VerticalGroup:new{ align = "left", VerticalSpan:new{ width = top_pad } }
 
     local note_w = TextWidget:new{
         text = opts.status_line or "",
@@ -902,7 +982,7 @@ function Home:buildBookCollection(sw, bh, opts)
         max_width = width,
     }
     col[#col + 1] = note_w
-    col[#col + 1] = VerticalSpan:new{ width = s(6) }
+    col[#col + 1] = VerticalSpan:new{ width = note_gap }
 
     local books = opts.books or {}
     if #books == 0 then
@@ -919,20 +999,17 @@ function Home:buildBookCollection(sw, bh, opts)
         }
     end
 
-    local avail = bh - note_w:getSize().h - s(16)
+    local bottom_pad = s(4)
+    local avail = math.max(s(120), bh - top_pad - note_w:getSize().h - note_gap - bottom_pad)
     local is_grid = settings:get_ui_view(opts.view_kind) == "grid"
-    local per_page, poster_h, cols
+    local per_page, grid
     if is_grid then
-        cols = settings:get_ui_grid_cols()
-        if cols <= 0 then cols = 3 end
-        local cfg_rows = settings:get_ui_grid_rows()
-        local captions = s(42)
-        local ideal = math.floor((width / cols - s(8)) / 0.71)
-        local rows = cfg_rows > 0 and cfg_rows or math.max(1, math.floor(avail / (ideal + captions) + 0.5))
-        poster_h = math.max(s(80), math.min(ideal, math.floor(avail / rows) - captions))
-        per_page = rows * cols
+        local caption_h = measureTileCaptionHeight()
+        grid = computeOptimalGrid(width, avail, caption_h)
+        per_page = grid.rows * grid.cols
     else
-        per_page = math.max(1, math.floor(avail / s(72)))
+        local list_row_h = s(70) + s(1)
+        per_page = math.max(1, math.floor(avail / list_row_h))
     end
 
     local total_p = math.max(1, math.ceil(#books / per_page))
@@ -945,12 +1022,18 @@ function Home:buildBookCollection(sw, bh, opts)
     end
 
     if is_grid then
-        local tile_w = math.floor(width / cols)
+        local cols = grid.cols
         local row_grp
         for i, b in ipairs(slice) do
-            if (i - 1) % cols == 0 then
+            local col_idx = (i - 1) % cols
+            if col_idx == 0 then
+                if i > 1 and grid.gap_y > 0 then
+                    col[#col + 1] = VerticalSpan:new{ width = grid.gap_y }
+                end
                 row_grp = HorizontalGroup:new{ align = "top" }
                 col[#col + 1] = row_grp
+            elseif grid.gap_x > 0 then
+                row_grp[#row_grp + 1] = HorizontalSpan:new{ width = grid.gap_x }
             end
             local read_n = tonumber(b.read_chapters) or 0
             local total_n = tonumber(b.total_chapters) or 0
@@ -960,8 +1043,10 @@ function Home:buildBookCollection(sw, bh, opts)
             row_grp[#row_grp + 1] = BookTile:new{
                 book = b,
                 cover_path = coverPathForBook(settings, b, opts.cover_subdir),
-                width = tile_w,
-                poster_h = poster_h,
+                width = grid.tile_w,
+                height = grid.tile_h,
+                poster_w = grid.pw,
+                poster_h = grid.ph,
                 sub_text = sub,
                 badge_right = prog_badge,
                 badge_bottom = st_badge,
@@ -1026,7 +1111,33 @@ end
 
 function Home:buildShelf(sw, bh)
     local settings = self.plugin.settings
-    local raw = self.shelf_books or {}
+    local raw_src = self.shelf_books or {}
+    local raw = {}
+    for i, b in ipairs(raw_src) do
+        local lp = b and b.book_id and State.getLocalProgress and State.getLocalProgress(b.book_id) or nil
+        if lp and (lp.chapter_idx or lp.item_id) then
+            local copy = {}
+            for k, v in pairs(b) do copy[k] = v end
+            if lp.item_id and lp.item_id ~= "" then copy.item_id = lp.item_id end
+            if lp.chapter_idx and lp.chapter_idx >= 1 then
+                copy.read_chapters = lp.chapter_idx
+                local tot = tonumber(copy.total_chapters) or tonumber(lp.total_chapters) or 0
+                if tot > 0 then
+                    copy.total_chapters = tot
+                    copy.progress = math.min(1, lp.chapter_idx / tot)
+                end
+            end
+            if lp.chapter_title and lp.chapter_title ~= "" then
+                copy.item_show_title = lp.chapter_title
+            end
+            if lp.updated_at and lp.updated_at > (tonumber(copy.last_read_time) or 0) then
+                copy.last_read_time = lp.updated_at
+            end
+            raw[i] = copy
+        else
+            raw[i] = b
+        end
+    end
     local sort_key = settings:get_shelf_sort()
     local sorted = sortBooks(raw, sort_key, settings:get_shelf_sort_asc())
     local books = sorted
@@ -1158,11 +1269,7 @@ function Home:buildSettings(sw, bh)
     if self.settings_route == "index" then
         local acc_val = settings:is_cookie_configured() and "已配置登录凭证（扫码/Cookie）" or "未登录 · 点此扫码登录"
         local sm = settings:get_ui_view("shelf")
-        local cols = settings:get_ui_grid_cols()
-        local rows = settings:get_ui_grid_rows()
-        local shelf_val = (sm == "grid")
-            and string.format("封面网格 · %d列 · %s", cols > 0 and cols or 3, rows > 0 and (rows .. "行") or "自动行")
-            or "列表视图"
+        local shelf_val = (sm == "grid") and "封面网格 · 自动适配" or "列表视图"
         local cmt_on = settings:getParaReviewEnabled()
         local cmt_val = (cmt_on
             and ("标签开 · 长按" .. settings:get_comment_hold_ms() .. "ms · ")
@@ -1234,17 +1341,9 @@ function Home:buildSettings(sw, bh)
         }
     elseif self.settings_route == "shelf" then
         col[#col + 1] = optionRow(self, w, "书架视图模式",
-            { { "grid", "封面网格" }, { "list", "列表视图" } },
+            { { "grid", "封面网格（自动适配）" }, { "list", "列表视图" } },
             settings:get_ui_view("shelf"),
             function(v) settings:set_ui_view("shelf", v); self.shelf_page = 1 end)
-        col[#col + 1] = optionRow(self, w, "网格列数",
-            { { 2, "2 列" }, { 3, "3 列" }, { 4, "4 列" } },
-            settings:get_ui_grid_cols(),
-            function(v) settings:set_ui_grid_cols(v); self.shelf_page = 1 end)
-        col[#col + 1] = optionRow(self, w, "网格行数",
-            { { 0, "自动" }, { 3, "3 行" }, { 4, "4 行" } },
-            settings:get_ui_grid_rows(),
-            function(v) settings:set_ui_grid_rows(v); self.shelf_page = 1 end)
         col[#col + 1] = optionRow(self, w, "书架排序",
             { { "last_read", "最近阅读" }, { "last_update", "最近更新" }, { "progress", "进度" }, { "title", "书名" } },
             settings:get_shelf_sort(),
@@ -1395,25 +1494,16 @@ function Home:refresh()
         body = self:buildShelf(screen.w, body_h)
     end
 
-    local nav = VerticalGroup:new{ align = "center" }
+    local root_col = VerticalGroup:new{ align = "left", header, body }
     if has_pager then
-        nav[#nav + 1] = UIKit.pager(self, screen.w, self.pagination or { page = 1, total = 1, go = function() end })
+        root_col[#root_col + 1] = UIKit.pager(self, screen.w, self.pagination or { page = 1, total = 1, go = function() end })
     end
-    nav[#nav + 1] = tab_bar
+    root_col[#root_col + 1] = tab_bar
 
-    local main_frame = FrameContainer:new{
-        width = screen.w, height = main_h, padding = 0, margin = 0, bordersize = 0,
-        background = Blitbuffer.COLOR_WHITE,
-        VerticalGroup:new{ align = "left", header, body },
-    }
     local root = FrameContainer:new{
         width = screen.w, height = screen.h, padding = 0, margin = 0, bordersize = 0,
         background = Blitbuffer.COLOR_WHITE,
-        OverlapGroup:new{
-            dimen = screen,
-            main_frame,
-            BottomContainer:new{ dimen = screen, nav },
-        },
+        root_col,
     }
 
     local old = self[1]

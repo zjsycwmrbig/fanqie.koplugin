@@ -11,6 +11,10 @@ local M = {
     -- 发现云端读得更靠后（比如在 App 上读了）就记在这里：下次开书定位把它
     -- 当第三来源取 max，本机进度一旦超过它就自然被盖过去（只增不减也安全）。
     cloud_ahead = {},
+    -- 本地持久化阅读进度（book_id -> { item_id, chapter_idx(1-based), chapter_title, total_chapters, updated_at }）。
+    -- 解决上传成功后 pending_progress 被清空、关文档后 current_document_path 置空，
+    -- 导致书架长按续读回退到过期 book.item_id 的问题。
+    local_progress = {},
     last_progress_report = {},
     -- 阅读中定期上传的定时器开关 / 代际 token。
     -- 切章会重建 ReaderUI（连带插件实例），定时器链必须靠 token 认出「我已被换掉」，
@@ -81,6 +85,7 @@ function M.loadReviewState(settings)
     M.loadDownloadState()
     -- 加载上一次退出时没传完的进度（见下方 persistPendingProgress 的说明）
     M.loadPendingProgress()
+    M.loadLocalProgress()
 end
 
 -- 把 enable_review 持久化到 Settings（若 settings 可用）
@@ -391,6 +396,11 @@ function M.localLatestChapterIndex(book_id, total, skip_cloud)
     if path and M.book_id_from_path and M.book_id_from_path(path) == id then
         consider(M.current_chapter_index)
     end
+    -- ②b 本地持久化阅读记录（上传清空 pending 或关文档后仍保留）
+    local lp = M.local_progress and M.local_progress[id]
+    if type(lp) == "table" and lp.chapter_idx then
+        consider(lp.chapter_idx)
+    end
     -- ③ 云端进度更靠后的登记（后台目录刷新时写入；本机一旦读过更后面，
     --    ①② 自然盖过它 —— max 语义下只增不减也安全）
     if not skip_cloud then
@@ -411,6 +421,49 @@ function M.markCloudAhead(book_id, idx)
     if not cur or idx > cur then
         M.cloud_ahead[id] = idx
     end
+end
+
+function M.loadLocalProgress()
+    if not M._settings_ref then return end
+    local ok, saved = pcall(function() return M._settings_ref:get("local_progress") end)
+    if ok and type(saved) == "table" then
+        M.local_progress = saved
+    end
+end
+
+function M.setLocalProgress(book_id, item_id, chapter_idx, chapter_title, total_chapters)
+    if book_id == nil then return end
+    local id = tostring(book_id)
+    local rec = type(M.local_progress[id]) == "table" and M.local_progress[id] or {}
+    if item_id ~= nil and tostring(item_id) ~= "" then
+        rec.item_id = tostring(item_id)
+    end
+    local idx = tonumber(chapter_idx)
+    if idx and idx >= 1 then
+        rec.chapter_idx = idx
+    end
+    if chapter_title ~= nil and tostring(chapter_title) ~= "" then
+        rec.chapter_title = tostring(chapter_title)
+    end
+    local tot = tonumber(total_chapters)
+    if tot and tot > 0 then
+        rec.total_chapters = tot
+    end
+    rec.updated_at = os.time()
+    M.local_progress[id] = rec
+    if M._settings_ref then
+        pcall(function()
+            M._settings_ref:set("local_progress", M.local_progress)
+            M._settings_ref:flush()
+        end)
+    end
+end
+
+function M.getLocalProgress(book_id)
+    if book_id == nil then return nil end
+    local rec = M.local_progress and M.local_progress[tostring(book_id)]
+    if type(rec) ~= "table" then return nil end
+    return rec
 end
 
 M.setLastProgressReport = function(item_id, progress)

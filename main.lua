@@ -826,6 +826,122 @@ end
 
 local PARA_REVIEW_PAGE_SIZE = 20
 
+function FanQiePlugin:_openParaReplySheet(parent_c, reply_entry)
+    if not CommentView then return end
+    local cid = tostring(parent_c.comment_id or parent_c.id or "")
+    if cid == "" then return end
+    local self_ref = self
+    local r_more_handle = nil
+    local viewer = CommentView:new{
+        title = _("子评论"),
+        comments = reply_entry.replies or {},
+        total = math.max(tonumber(reply_entry.total) or 0, tonumber(parent_c.reply_count) or 0, #(reply_entry.replies or {})),
+        has_more = reply_entry.has_more == true and tostring(reply_entry.cursor or "") ~= "",
+        is_replies = true,
+        parent_comment = parent_c,
+        side = self.settings:get_comment_side(),
+        width_pct = self.settings:get_comment_width(),
+        font_size = self.settings:get_comment_font_size(),
+        on_refresh = function()
+            self_ref:_fetchAndOpenParaReplies(parent_c, true)
+        end,
+        on_load_more = function(view)
+            if not reply_entry.has_more or tostring(reply_entry.cursor or "") == "" then
+                view:appendPage({}, reply_entry.total, false)
+                return
+            end
+            if r_more_handle and r_more_handle.cancel then r_more_handle.cancel(); r_more_handle = nil end
+            local cursor = reply_entry.cursor
+            if not (Async and Async.run) then
+                view:setLoadError(_("异步模块不可用"))
+                return
+            end
+            r_more_handle = Async.run(function()
+                local c = Client:new(self_ref.settings)
+                local pg, ferr = c:official_get_para_replies(cid, {
+                    count = PARA_REVIEW_PAGE_SIZE,
+                    cursor = cursor,
+                })
+                if not pg then error(ferr or "加载子评论失败", 0) end
+                return pg
+            end, function(ok, pg, err)
+                r_more_handle = nil
+                if not ok or type(pg) ~= "table" then
+                    view:setLoadError(_("加载子评论失败: ") .. tostring(err or pg))
+                    return
+                end
+                local seen = {}
+                for _i, rm in ipairs(reply_entry.replies or {}) do
+                    local rid = rm.reply_id or rm.comment_id or rm.id
+                    if rid then seen[tostring(rid)] = true end
+                end
+                local new_items = {}
+                for _i, rm in ipairs(pg.replies or {}) do
+                    local rid = rm.reply_id or rm.comment_id or rm.id
+                    local key = rid and tostring(rid) or nil
+                    if not key or not seen[key] then
+                        if key then seen[key] = true end
+                        reply_entry.replies[#reply_entry.replies + 1] = rm
+                        new_items[#new_items + 1] = rm
+                    end
+                end
+                reply_entry.cursor = tostring(pg.cursor or "")
+                reply_entry.has_more = pg.has_more == true and reply_entry.cursor ~= "" and reply_entry.cursor ~= cursor and #new_items > 0
+                reply_entry.total = math.max(tonumber(reply_entry.total) or 0, tonumber(pg.total) or 0, #reply_entry.replies)
+                view:appendPage(new_items, reply_entry.total, reply_entry.has_more)
+            end, { poll_interval = 0.125, timeout = 45, tag = "para_reply_more" })
+        end,
+        on_dismiss = function()
+            if r_more_handle and r_more_handle.cancel then r_more_handle.cancel(); r_more_handle = nil end
+        end,
+    }
+    viewer:show()
+end
+
+function FanQiePlugin:_fetchAndOpenParaReplies(parent_c, force_refresh)
+    local cid = tostring((parent_c and (parent_c.comment_id or parent_c.id)) or "")
+    if cid == "" then return end
+    self._para_reply_cache = self._para_reply_cache or {}
+    if not force_refresh and self._para_reply_cache[cid] then
+        self:_openParaReplySheet(parent_c, self._para_reply_cache[cid])
+        return
+    end
+    if self._para_reply_handle and self._para_reply_handle.cancel then
+        self._para_reply_handle.cancel()
+        self._para_reply_handle = nil
+    end
+    if not (Async and Async.run) then
+        showCommentToast(_("异步模块不可用"), 2)
+        return
+    end
+    local self_ref = self
+    showCommentToast(force_refresh and _("正在刷新子评论…") or _("正在加载子评论…"), 15)
+    self._para_reply_handle = Async.run(function()
+        local c = Client:new(self_ref.settings)
+        local pg, ferr = c:official_get_para_replies(cid, {
+            count = PARA_REVIEW_PAGE_SIZE,
+            cursor = "",
+        })
+        if not pg then error(ferr or "获取子评论失败", 0) end
+        return pg
+    end, function(ok, pg, err)
+        self_ref._para_reply_handle = nil
+        hideCommentToast()
+        if not ok or type(pg) ~= "table" then
+            showCommentToast(_("获取子评论失败: ") .. tostring(err or pg), 3)
+            return
+        end
+        local entry = {
+            replies = pg.replies or {},
+            cursor = tostring(pg.cursor or ""),
+            has_more = pg.has_more == true and tostring(pg.cursor or "") ~= "",
+            total = math.max(tonumber(pg.total) or 0, tonumber(parent_c.reply_count) or 0, #(pg.replies or {})),
+        }
+        self_ref._para_reply_cache[cid] = entry
+        self_ref:_openParaReplySheet(parent_c, entry)
+    end, { poll_interval = 0.125, timeout = 45, tag = "para_replies" })
+end
+
 function FanQiePlugin:_openParaSideSheet(index, bubble_count, entry)
     if not CommentView then return end
     if self._para_viewer then
@@ -844,8 +960,21 @@ function FanQiePlugin:_openParaSideSheet(index, bubble_count, entry)
         on_refresh = function()
             self_ref:showParaReviewDetail(index, { force_refresh = true })
         end,
+        on_open_replies = function(parent_c)
+            self_ref:_fetchAndOpenParaReplies(parent_c, false)
+        end,
         on_load_more = function(viewer)
             self_ref:_loadMoreParaReview(index, viewer)
+        end,
+        on_dismiss = function()
+            if self_ref._para_more_handle and self_ref._para_more_handle.cancel then
+                self_ref._para_more_handle.cancel()
+                self_ref._para_more_handle = nil
+            end
+            if self_ref._para_reply_handle and self_ref._para_reply_handle.cancel then
+                self_ref._para_reply_handle.cancel()
+                self_ref._para_reply_handle = nil
+            end
         end,
         on_close = function()
             self_ref._para_viewer = nil
@@ -857,13 +986,21 @@ end
 function FanQiePlugin:_loadMoreParaReview(index, viewer)
     local reviews = _state.getCurrentParaReviews()
     local pr = reviews and reviews[index]
-    if not pr or not pr.ident then return end
+    if not pr or not pr.ident then
+        if viewer and viewer.setLoadError then viewer:setLoadError(_("段评索引已失效")) end
+        return
+    end
     local ident = pr.ident
     self._para_cache = self._para_cache or {}
     local entry = self._para_cache[ident]
-    if not entry or not entry.has_more or tostring(entry.cursor or "") == "" then return end
-    if entry._loading_more then return end
-    entry._loading_more = true
+    if not entry or not entry.has_more or tostring(entry.cursor or "") == "" then
+        if viewer and viewer.appendPage then viewer:appendPage({}, entry and entry.total or 0, false) end
+        return
+    end
+    if self._para_more_handle and self._para_more_handle.cancel then
+        self._para_more_handle.cancel()
+        self._para_more_handle = nil
+    end
 
     local book = self:getCurrentBook()
     local book_id = book and book.book_id or nil
@@ -871,10 +1008,9 @@ function FanQiePlugin:_loadMoreParaReview(index, viewer)
     local bubble_count = tonumber(pr.count) or 0
     local cursor = entry.cursor
     local self_ref = self
-    showCommentToast(_("正在加载更多段评…"), 3)
 
     if Async and Async.run then
-        Async.run(function()
+        self._para_more_handle = Async.run(function()
             local c = Client:new(self_ref.settings)
             local pg, ferr = c:official_get_para_review(ident, {
                 count = PARA_REVIEW_PAGE_SIZE,
@@ -883,35 +1019,38 @@ function FanQiePlugin:_loadMoreParaReview(index, viewer)
             if not pg then error(ferr or "加载更多失败", 0) end
             return pg
         end, function(ok, pg, err)
-            entry._loading_more = false
-            hideCommentToast()
+            self_ref._para_more_handle = nil
             if not ok or type(pg) ~= "table" then
-                showCommentToast(_("加载更多失败: ") .. tostring(err or pg), 2.5)
+                if viewer and viewer.setLoadError then
+                    viewer:setLoadError(_("加载更多失败: ") .. tostring(err or pg))
+                end
                 return
             end
             local seen = {}
             for _i, cm in ipairs(entry.comments or {}) do
                 if cm.comment_id then seen[tostring(cm.comment_id)] = true end
             end
+            local new_items = {}
             for _i, cm in ipairs(pg.comments or {}) do
                 local cid = cm.comment_id and tostring(cm.comment_id) or nil
                 if not cid or not seen[cid] then
                     if cid then seen[cid] = true end
                     entry.comments[#entry.comments + 1] = cm
+                    new_items[#new_items + 1] = cm
                 end
             end
             entry.cursor = tostring(pg.cursor or "")
-            entry.has_more = pg.has_more == true and entry.cursor ~= "" and entry.cursor ~= cursor
+            entry.has_more = pg.has_more == true and entry.cursor ~= "" and entry.cursor ~= cursor and #new_items > 0
             entry.total = math.max(tonumber(entry.total) or 0, tonumber(pg.total) or 0, #entry.comments)
             if book_id and item_id then
                 Content.save_para_comment_cache(self_ref.settings, book_id, item_id, index, entry)
             end
             if viewer and self_ref._para_viewer == viewer then
-                viewer:updateData(entry.comments, math.max(entry.total, bubble_count), entry.has_more)
+                viewer:appendPage(new_items, math.max(entry.total, bubble_count), entry.has_more)
             end
         end, { poll_interval = 0.125, timeout = 45, tag = "para_more" })
     else
-        entry._loading_more = false
+        if viewer and viewer.setLoadError then viewer:setLoadError(_("异步模块不可用")) end
     end
 end
 
@@ -4360,6 +4499,7 @@ function FanQiePlugin:navigateToChapter(book, chapters, chapter_index, opts)
         pcall(Content.upgrade_chapter_file, existing_path, false, review_enabled, self.settings)
         _state.current_chapter_index = chapter_index
         _state.pre_download_triggered = false
+        self:_recordLocalProgress(book, chapters, chapter_index)
         -- 加载段评数据到全局状态
         if review_enabled then
             local reviews = Content.load_para_reviews_index(self.settings, book.book_id, item_id)
@@ -4419,6 +4559,7 @@ function FanQiePlugin:navigateToChapter(book, chapters, chapter_index, opts)
         _state.current_chapter_index = chapter_index
         _state.pre_download_triggered = false
         _state.is_downloading = false
+        self:_recordLocalProgress(book, chapters, chapter_index)
         self:showReaderUI(path, chapter)
 
         if opts.after_navigate then
@@ -4433,6 +4574,55 @@ function FanQiePlugin:navigateToChapter(book, chapters, chapter_index, opts)
            on_heartbeat = make_page_heartbeat(self, chapter, comic) })
 
     return true
+end
+
+-- 同步更新本地持久化阅读进度与书架内存/磁盘缓存，确保书架角标、目录「当前」和长按续读完全一致。
+function FanQiePlugin:_recordLocalProgress(book, chapters, chapter_index)
+    if not (book and book.book_id and chapters and chapter_index) then return end
+    local ch = chapters[chapter_index]
+    if not ch then return end
+    local bid = tostring(book.book_id)
+    local item_id = tostring(ch.itemId or ch.item_id or "")
+    local title = tostring(ch.title or "")
+    local total = #chapters
+    local now = os.time()
+
+    if _state.setLocalProgress then
+        _state.setLocalProgress(bid, item_id, chapter_index, title, total)
+    end
+
+    local function patchBook(b)
+        if not b or tostring(b.book_id or "") ~= bid then return false end
+        if item_id ~= "" then b.item_id = item_id end
+        b.read_chapters = chapter_index
+        if total > 0 then
+            b.total_chapters = math.max(tonumber(b.total_chapters) or 0, total)
+            b.progress = math.min(1, chapter_index / b.total_chapters)
+        end
+        if title ~= "" then b.item_show_title = title end
+        b.last_read_time = now
+        return true
+    end
+
+    patchBook(book)
+    local changed = false
+    if type(self._shelf_books) == "table" then
+        for _i, b in ipairs(self._shelf_books) do
+            if patchBook(b) then changed = true end
+        end
+    end
+    if self.home and type(self.home.shelf_books) == "table" then
+        for _i, b in ipairs(self.home.shelf_books) do
+            if patchBook(b) then changed = true end
+        end
+    end
+    if changed and Bookshelf and Bookshelf.save_shelf_cache then
+        local list = (self.home and type(self.home.shelf_books) == "table" and #self.home.shelf_books > 0)
+            and self.home.shelf_books or self._shelf_books
+        if type(list) == "table" and #list > 0 then
+            pcall(Bookshelf.save_shelf_cache, self.settings, list)
+        end
+    end
 end
 
 function FanQiePlugin:openChapter(book, chapters, chapter_index)
@@ -5952,46 +6142,77 @@ end
 -- Book opening (from bookshelf or direct)
 -- ===========================================================================
 
--- 用缓存目录进入阅读（离线模式或网络获取失败时的回退路径）
-function FanQiePlugin:_openBookWithCache(book, cached_chapters)
+-- 用缓存目录进入阅读（离线模式 / 联网缓存快路径 / 网络失败回退）
+-- @param is_offline boolean|nil true = 离线模式（目标章未缓存时向后找已缓存章）；false/nil = 在线（不跳章，按需下载）
+function FanQiePlugin:_openBookWithCache(book, cached_chapters, is_offline)
     if not cached_chapters or #cached_chapters == 0 then return end
     UIManager:scheduleIn(0.1, function()
         getCachedChapters(self, book)
     end)
-    -- 从 book.item_id（书架中的上次阅读章节）找起始索引
-    local start_index = 1
-    if book.item_id then
-        local target_item_id = tostring(book.item_id)
+
+    local function findByItemId(target_id)
+        if not target_id or tostring(target_id) == "" then return nil end
+        local want = tostring(target_id)
         for idx, ch in ipairs(cached_chapters) do
-            if tostring(ch.itemId or ch.item_id) == target_item_id then
-                start_index = idx
-                break
+            if tostring(ch.itemId or ch.item_id or "") == want then
+                return idx
+            end
+        end
+        return nil
+    end
+
+    local bid = tostring(book.book_id or "")
+    local start_index = nil
+
+    -- ① 若当前阅读器正打开着这本书，直接沿用当前正在读的章节
+    local cur_path = _state.current_document_path
+    if cur_path and _state.book_id_from_path and tostring(_state.book_id_from_path(cur_path)) == bid
+            and _state.current_chapter_index and _state.current_chapter_index >= 1
+            and _state.current_chapter_index <= #cached_chapters then
+        start_index = _state.current_chapter_index
+    end
+
+    -- ② 优先使用本地持久化阅读进度（精确 item_id > chapter_idx），避免上传清空 pending 或关文档后回跳到过期书架缓存
+    if not start_index and _state.getLocalProgress then
+        local lp = _state.getLocalProgress(bid)
+        if lp then
+            start_index = findByItemId(lp.item_id)
+            if not start_index and lp.chapter_idx and lp.chapter_idx >= 1 and lp.chapter_idx <= #cached_chapters then
+                start_index = lp.chapter_idx
             end
         end
     end
-    -- 🔴 本地更靠后的进度压过书架缓存（离线阅读回跳修复）：`book.item_id` 只表示
-    --    云端/书架进度（本地从不写），离线读过的章节全在 pending 落盘里 ——
-    --    不比一下就会跳回上次联网时的章。与 openBook 有网分支同口径。
+
+    -- ③ 其次回退到 book.item_id（书架记录的云端进度）
+    if not start_index and book.item_id then
+        start_index = findByItemId(book.item_id)
+    end
+    start_index = start_index or 1
+
+    -- ④ 若有更靠后的未上传 pending 或后台检测到的 cloud_ahead，取更靠后的章
     local local_idx = _state.localLatestChapterIndex(book.book_id, #cached_chapters)
     if local_idx and local_idx > start_index then
         start_index = local_idx
     end
-    -- 如果上次阅读的章节没有缓存，向后找第一个有缓存的章节
-    local chapter_cache = Content.load_cache_index(self.settings, book.book_id)
-    if chapter_cache then
-        local start_item_id = tostring(cached_chapters[start_index].itemId or cached_chapters[start_index].item_id or "")
-        if not chapter_cache[start_item_id] then
-            if Log then Log.info("openBook: last read chapter not cached, finding next cached") end
-            for idx = start_index, #cached_chapters do
-                local item_id = tostring(cached_chapters[idx].itemId or cached_chapters[idx].item_id or "")
-                if chapter_cache[item_id] then
-                    start_index = idx
-                    break
+
+    -- ⑤ 仅在真正离线时，才在当前章未缓存时向后找第一个已缓存章节；在线时直接按需下载目标章，绝不乱跳章
+    if is_offline then
+        local chapter_cache = Content.load_cache_index(self.settings, book.book_id)
+        if chapter_cache then
+            local start_item_id = tostring(cached_chapters[start_index].itemId or cached_chapters[start_index].item_id or "")
+            if not chapter_cache[start_item_id] then
+                if Log then Log.info("openBook(offline): last read chapter not cached, finding next cached") end
+                for idx = start_index, #cached_chapters do
+                    local item_id = tostring(cached_chapters[idx].itemId or cached_chapters[idx].item_id or "")
+                    if chapter_cache[item_id] then
+                        start_index = idx
+                        break
+                    end
                 end
             end
         end
     end
-    if Log then Log.info("openBookWithCache: start_index=" .. start_index) end
+    if Log then Log.info("openBookWithCache: start_index=" .. start_index .. " offline=" .. tostring(is_offline == true)) end
     self:openChapter(book, cached_chapters, start_index)
 end
 
@@ -6142,7 +6363,7 @@ function FanQiePlugin:openBook(book)
     -- 有缓存 + 无网络：离线模式，直接用缓存打开，跳过云端进度同步
     if has_cache and not self:checkNetwork() then
         if Log then Log.info("openBook: offline mode, using cached chapters") end
-        self:_openBookWithCache(book, cached_chapters)
+        self:_openBookWithCache(book, cached_chapters, true)
         return
     end
 
@@ -6152,7 +6373,7 @@ function FanQiePlugin:openBook(book)
     -- 记到 cloud_ahead，下次开书定位时生效。
     if has_cache then
         if Log then Log.info("openBook: cache fast path, background refresh") end
-        self:_openBookWithCache(book, cached_chapters)
+        self:_openBookWithCache(book, cached_chapters, false)
         self:_refreshCatalogInBackground(book, #cached_chapters)
         return
     end

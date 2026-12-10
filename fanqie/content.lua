@@ -2159,6 +2159,7 @@ local function unpack_para_record(rec)
             user_name = it.u or "匿名",
             text = it.t or "",
             digg_count = tonumber(it.l) or 0,
+            reply_count = tonumber(it.r) or 0,
             titles = it.a and { "作者" } or nil,
         }
     end
@@ -2186,6 +2187,8 @@ local function pack_para_record(payload)
         }
         if is_author then row.a = true end
         if c.comment_id then row.id = tostring(c.comment_id) end
+        local rc = tonumber(c.reply_count) or 0
+        if rc > 0 then row.r = rc end
         items[#items + 1] = row
     end
     local rec = {
