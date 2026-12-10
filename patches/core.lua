@@ -293,7 +293,23 @@ M.install = function()
         return idx
     end
 
+    local Device = require("device")
+    local Screen = Device.screen
+
     local function fanqie_para_at_point(ui, x, y)
+        local doc = ui and ui.document
+        if doc and not ui.paging and type(doc.getLinkFromPosition) == "function" then
+            local ok, link_xp, a_xp = pcall(doc.getLinkFromPosition, doc, { x = x, y = y })
+            if ok then
+                if type(link_xp) == "string" and link_xp ~= "" then
+                    local idx = tonumber(link_xp:match("fanqie%-para:%s*#?(%d+)"))
+                    if idx then return idx end
+                end
+                if type(a_xp) == "string" and a_xp ~= "" then
+                    return fanqie_para_idx_from_a_xpointer(ui, a_xp)
+                end
+            end
+        end
         local rl = ui and ui.link
         if not (rl and not ui.paging and type(rl.getLinkFromGes) == "function") then return nil end
         local ok_l, link = pcall(rl.getLinkFromGes, rl, { pos = { x = x, y = y } })
@@ -301,26 +317,85 @@ M.install = function()
         return a_xp and fanqie_para_idx_from_a_xpointer(ui, a_xp) or nil
     end
 
-    -- 长按热区：落在段评标签上，或标签右侧直至屏幕右边缘的同一行区域。
-    -- 向左扫描仅在当前位置位于标签本身或其右侧时命中，标签左侧正文仍保留原生查词/划线。
-    local function fanqie_para_in_tag_to_right_zone(ui, x, y)
-        for _i, dy in ipairs({ 0, -10, 10 }) do
-            local idx = fanqie_para_at_point(ui, x, y + dy)
-            if idx then return idx end
-        end
-        local step = 24
-        for tx = x - step, 24, -step do
-            local idx = fanqie_para_at_point(ui, tx, y)
-            if idx then return idx end
-        end
-        for _i, dy in ipairs({ -10, 10 }) do
-            for tx = x - step, 24, -step do
-                local idx = fanqie_para_at_point(ui, tx, y + dy)
-                if idx then return idx end
+    -- 优先使用 CREngine 缓存的 getPageLinks(false) 精确获取 (idx, box)，与起点插件一致：
+    -- 命中标签本身或其同一行右侧直至屏边任意位置。
+    local function fanqie_para_from_page_links(ui, x, y)
+        local doc = ui and ui.document
+        if not doc or ui.paging or type(doc.getPageLinks) ~= "function" then return nil, nil end
+        local ok, links = pcall(doc.getPageLinks, doc, false)
+        if not ok or type(links) ~= "table" then return nil, nil end
+        local sc = function(px) return Screen:scaleBySize(px) end
+        local pad_y = math.max(14, sc(14))
+        local pad_left = math.max(12, sc(10))
+        local best_idx, best_box, best_dy = nil, nil, 1e9
+        for _i, lk in ipairs(links) do
+            local uri = lk.uri or lk.section or ""
+            local idx = tonumber(tostring(uri):match("fanqie%-para:%s*#?(%d+)"))
+            if not idx and lk.a_xpointer then
+                idx = fanqie_para_idx_from_a_xpointer(ui, lk.a_xpointer)
+            end
+            if idx then
+                local x0, y0, x1, y1
+                if type(lk.segments) == "table" and lk.segments[1] then
+                    local s = lk.segments[1]
+                    x0, y0, x1, y1 = s.x0, s.y0, s.x1, s.y1
+                elseif lk.start_x and lk.start_y and lk.end_x and lk.end_y then
+                    x0, y0, x1, y1 = lk.start_x, lk.start_y, lk.end_x, lk.end_y
+                end
+                if x0 and y0 and x1 and y1 then
+                    local top = math.min(y0, y1)
+                    local bot = math.max(y0, y1)
+                    if bot - top < 8 then
+                        local lh = math.max(20, sc(16))
+                        top = top - math.floor(lh / 2)
+                        bot = bot + math.floor(lh / 2)
+                    end
+                    local left = math.min(x0, x1)
+                    local right = math.max(x0, x1)
+                    if y >= top - pad_y and y <= bot + pad_y and x >= left - pad_left then
+                        local cy = (top + bot) / 2
+                        local dy = math.abs(y - cy)
+                        if dy < best_dy then
+                            best_dy = dy
+                            best_idx = idx
+                            best_box = { x = left, y = top, w = math.max(20, right - left), h = math.max(16, bot - top) }
+                        end
+                    end
+                end
             end
         end
-        return nil
+        return best_idx, best_box
     end
+
+    -- 长按热区：优先 getPageLinks 零扫描精确命中，未命中再回退逐点向左扫描。
+    local function fanqie_para_in_tag_to_right_zone(ui, x, y)
+        local pidx, pbox = fanqie_para_from_page_links(ui, x, y)
+        if pidx then return pidx, pbox end
+
+        local sc = function(px) return Screen:scaleBySize(px) end
+        local dy_near = math.max(10, sc(9))
+        local dy_far = math.max(18, sc(17))
+        local dx_right = math.max(10, sc(8))
+        local step = math.max(10, sc(8))
+        local left_min = math.max(16, sc(12))
+
+        for _i, dy in ipairs({ 0, -dy_near, dy_near, -dy_far, dy_far }) do
+            for _j, dx in ipairs({ 0, dx_right, -dx_right }) do
+                local idx = fanqie_para_at_point(ui, x + dx, y + dy)
+                if idx then return idx, { x = x + dx - sc(16), y = y + dy - sc(10), w = sc(34), h = sc(20) } end
+            end
+        end
+        for _i, dy in ipairs({ 0, -dy_near, dy_near, -dy_far, dy_far }) do
+            local ty = y + dy
+            for tx = x - step, left_min, -step do
+                local idx = fanqie_para_at_point(ui, tx, ty)
+                if idx then return idx, { x = tx - sc(16), y = ty - sc(10), w = sc(34), h = sc(20) } end
+            end
+        end
+        return nil, nil
+    end
+
+    M._find_para_in_zone = fanqie_para_in_tag_to_right_zone
 
     -- 短按穿透：短按段评标签直接返回 false，让翻页手势正常工作，也不弹「无效链接」。
     if not ReaderLink[M._mark_link_v2] then
@@ -349,37 +424,62 @@ M.install = function()
         ReaderLink[M._mark_link] = true
     end
 
-    -- =========================================================================
-    -- 补丁6：ReaderHighlight — 长按段评标签或其右侧至屏边触发段评侧栏
-    -- =========================================================================
+    -- 标记已安装（长按优先热区由 M.registerCommentHold(ui) 注入 TouchZones，优先级高于四角/底栏/划词）
     local ok_h, ReaderHighlight = pcall(require, "apps/reader/modules/readerhighlight")
-    if ok_h and ReaderHighlight and not ReaderHighlight[M._mark_hold] then
-        local original_onHold = ReaderHighlight.onHold
-        function ReaderHighlight:onHold(arg, ges)
-            if self.ui and ges and ges.pos and is_fanqie_path(nil, self.ui) then
-                local idx = fanqie_para_in_tag_to_right_zone(self.ui, ges.pos.x, ges.pos.y)
-                if idx then
-                    if type(self.clear) == "function" then pcall(self.clear, self) end
-                    self._fanqie_swallow_release = true
-                    self.ui:handleEvent(Event:new("FanQieParaReview", idx))
-                    return true
-                end
-            end
-            return original_onHold(self, arg, ges)
-        end
-
-        local original_onHoldRelease = ReaderHighlight.onHoldRelease
-        if type(original_onHoldRelease) == "function" then
-            function ReaderHighlight:onHoldRelease(arg, ges)
-                if self._fanqie_swallow_release then
-                    self._fanqie_swallow_release = nil
-                    return true
-                end
-                return original_onHoldRelease(self, arg, ges)
-            end
-        end
+    if ok_h and ReaderHighlight then
         ReaderHighlight[M._mark_hold] = true
     end
+end
+
+-- 在番茄章节的 ReaderUI 实例上注册高优先级长按热区：
+-- 显式 overrides 四角长按、底栏长按和划词长按，确保边角附近的段评标签也能准确触发段评（与起点插件一致）。
+M.registerCommentHold = function(ui)
+    local Device = require("device")
+    if not ui or not Device:isTouchDevice() or type(ui.registerTouchZones) ~= "function" then return end
+    if ui._fanqie_comment_hold_registered then return end
+    ui._fanqie_comment_hold_registered = true
+
+    local Event = require("ui/event")
+    local fullscreen = { ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1 }
+    local handled_hold = false
+    ui:registerTouchZones({
+        {
+            id = "fanqie_comment_hold",
+            ges = "hold",
+            screen_zone = fullscreen,
+            overrides = {
+                "hold_top_left_corner", "hold_top_right_corner",
+                "hold_bottom_left_corner", "hold_bottom_right_corner",
+                "readerhighlight_hold", "readerfooter_hold",
+            },
+            handler = function(ges)
+                handled_hold = false
+                if not ges or not ges.pos or not is_fanqie_path(nil, ui) then return end
+                local finder = M._find_para_in_zone
+                if not finder then return end
+                local idx, box = finder(ui, ges.pos.x, ges.pos.y)
+                if not idx then return end
+                if ui.highlight and type(ui.highlight.clear) == "function" then
+                    pcall(ui.highlight.clear, ui.highlight)
+                end
+                handled_hold = true
+                ui:handleEvent(Event:new("FanQieParaReview", idx, box))
+                return true
+            end,
+        },
+        {
+            id = "fanqie_comment_hold_release",
+            ges = "hold_release",
+            screen_zone = fullscreen,
+            overrides = { "readerhighlight_hold_release" },
+            handler = function()
+                if handled_hold then
+                    handled_hold = false
+                    return true
+                end
+            end,
+        },
+    })
 end
 
 return M

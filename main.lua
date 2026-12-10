@@ -427,6 +427,11 @@ function FanQiePlugin:onReaderReady()
             Log.error("mute end_document_action failed:", tostring(err))
         end
         pcall(function() self:_applyHoldThreshold() end)
+        pcall(function()
+            if Patches and Patches.registerCommentHold then
+                Patches.registerCommentHold(self.ui)
+            end
+        end)
         -- 打开或冷启动续读老缓存章节时，自动就地升级清除下滑虚线并同步实/虚框样式
         pcall(function()
             local doc_file = self.ui and self.ui.document and self.ui.document.file
@@ -1108,25 +1113,79 @@ function FanQiePlugin:showParaReviewDetail(index, opts)
     if self._para_inflight[ident] then return end
     self._para_inflight[ident] = true
 
-    local function reloadDoc(cb)
+    local function currentReaderPage()
         local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
-        if ok_r and ReaderUI and ReaderUI.instance and ReaderUI.instance.reloadDocument then
-            ReaderUI.instance:reloadDocument(nil, true, cb)
-        elseif cb then
-            cb()
+        local ui = ok_r and ReaderUI and ReaderUI.instance or nil
+        if ui and ui.view and ui.view.state then return ui.view.state.page end
+        return nil
+    end
+
+    local loading_rect = nil
+    local function hideLoadingBadge(repaint)
+        if not loading_rect then return end
+        local r = loading_rect
+        loading_rect = nil
+        if repaint ~= false then
+            local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
+            if ok_r and ReaderUI and ReaderUI.instance then
+                UIManager:setDirty(ReaderUI.instance, "ui", r)
+            end
         end
+    end
+
+    -- 非阻塞直接绘 "---" 覆盖在标签上（与起点插件一致：不重载整页、不闪屏、不阻挡翻页）
+    local function showLoadingBadge(box)
+        hideLoadingBadge(true)
+        if not box or not Screen then return end
+        local Blitbuffer = require("ffi/blitbuffer")
+        local CenterContainer = require("ui/widget/container/centercontainer")
+        local Font = require("ui/font")
+        local FrameContainer = require("ui/widget/container/framecontainer")
+        local Geom = require("ui/geometry")
+        local TextWidget = require("ui/widget/textwidget")
+        local sc = function(px) return Screen:scaleBySize(px) end
+        local lbl = TextWidget:new{
+            text = "---",
+            face = Font:getFace("smallinfofont", 13),
+            fgcolor = Blitbuffer.COLOR_BLACK,
+        }
+        local fw = math.max(box.w + sc(4), lbl:getSize().w + sc(8))
+        local fh = math.max(box.h + sc(2), lbl:getSize().h + sc(4))
+        local frame = FrameContainer:new{
+            width = fw, height = fh,
+            padding = 0, margin = 0, bordersize = sc(1),
+            color = Blitbuffer.COLOR_BLACK, background = Blitbuffer.COLOR_WHITE,
+            CenterContainer:new{
+                dimen = Geom:new{ w = math.max(box.w + sc(2), lbl:getSize().w + sc(6)), h = math.max(box.h, lbl:getSize().h + sc(2)) },
+                lbl,
+            },
+        }
+        local sz = frame:getSize()
+        local x = math.max(0, math.min(Screen:getWidth() - sz.w, math.floor(box.x + (box.w - sz.w) / 2)))
+        local y = math.max(0, math.min(Screen:getHeight() - sz.h, math.floor(box.y + (box.h - sz.h) / 2)))
+        frame:paintTo(Screen.bb, x, y)
+        Screen:refreshUI(x, y, sz.w, sz.h)
+        loading_rect = Geom:new{ x = x, y = y, w = sz.w, h = sz.h }
+        frame:free(true)
+    end
+
+    local start_page = currentReaderPage()
+    if opts.box then
+        pcall(showLoadingBadge, opts.box)
+    else
+        showCommentToast(_("正在加载段评…"), 15)
     end
 
     local function finishFetch(ok, pg, err)
         self_ref._para_inflight[ident] = nil
-        if _state.isChapterNavigating() then return end
+        local same_ch = not _state.isChapterNavigating() and (self_ref:_currentDocChapterItemId() == item_id)
+        local same_page = same_ch and (start_page == nil or currentReaderPage() == start_page)
+        hideLoadingBadge(same_page)
+        hideCommentToast()
         if not ok or type(pg) ~= "table" then
-            if html_path then
-                Content.update_comment_tag_state(html_path, index, bubble_count, cached and "cached" or "idle")
-            end
-            reloadDoc(function()
+            if same_page then
                 showCommentToast(_("段评获取失败: ") .. tostring(err or pg), 2.5)
-            end)
+            end
             return
         end
         local entry = {
@@ -1139,42 +1198,34 @@ function FanQiePlugin:showParaReviewDetail(index, opts)
         if book_id and item_id then
             Content.save_para_comment_cache(self_ref.settings, book_id, item_id, index, entry)
         end
+        -- 静默更新磁盘 HTML 为实框，下次打开原生显示实框，当前不整页重载闪屏
         if html_path then
             Content.update_comment_tag_state(html_path, index, bubble_count, "cached")
         end
-        reloadDoc(function()
+        if same_page then
             self_ref:_openParaSideSheet(index, bubble_count, entry)
-        end)
-    end
-
-    local function startRequest()
-        if Async and Async.run then
-            Async.run(function()
-                local c = Client:new(self_ref.settings)
-                local pg, ferr = c:official_get_para_review(ident, {
-                    count = PARA_REVIEW_PAGE_SIZE,
-                    cursor = "",
-                })
-                if not pg then error(ferr or "段评列表获取失败", 0) end
-                return pg
-            end, function(ok, pg, err)
-                finishFetch(ok, pg, err)
-            end, { poll_interval = 0.125, timeout = 45, tag = "para_review" })
-        else
-            local c = self_ref.client or Client:new(self_ref.settings)
-            local ok_c, pg, ferr = pcall(c.official_get_para_review, c, ident, {
-                count = PARA_REVIEW_PAGE_SIZE,
-                cursor = "",
-            })
-            finishFetch(ok_c and pg ~= nil, pg, ferr or pg)
         end
     end
 
-    -- 先将行内标签切换为「请求中…」（黑色虚框），静默重载页面后再异步请求（无弹窗遮挡）
-    if html_path and Content.update_comment_tag_state(html_path, index, bubble_count, "loading") then
-        reloadDoc(startRequest)
+    if Async and Async.run then
+        Async.run(function()
+            local c = Client:new(self_ref.settings)
+            local pg, ferr = c:official_get_para_review(ident, {
+                count = PARA_REVIEW_PAGE_SIZE,
+                cursor = "",
+            })
+            if not pg then error(ferr or "段评列表获取失败", 0) end
+            return pg
+        end, function(ok, pg, err)
+            finishFetch(ok, pg, err)
+        end, { poll_interval = 0.125, timeout = 45, tag = "para_review" })
     else
-        startRequest()
+        local c = self_ref.client or Client:new(self_ref.settings)
+        local ok_c, pg, ferr = pcall(c.official_get_para_review, c, ident, {
+            count = PARA_REVIEW_PAGE_SIZE,
+            cursor = "",
+        })
+        finishFetch(ok_c and pg ~= nil, pg, ferr or pg)
     end
 end
 
@@ -2496,7 +2547,7 @@ end
 --
 -- 解决方案：通过 patches/core.lua 猴补丁 ReaderLink.onGotoLink，在原函数之前
 -- 检查 fanqie-para: 前缀，匹配则派发 FanQieParaReview 事件给本插件。
-function FanQiePlugin:onFanQieParaReview(idx)
+function FanQiePlugin:onFanQieParaReview(idx, box)
     if not self:isCurrentDocFanqie() then return end
     if not idx then return end
     -- 章节切换中（onEndOfBook→navigateToChapter）：忽略段评请求，防止弹窗闪现
@@ -2505,7 +2556,7 @@ function FanQiePlugin:onFanQieParaReview(idx)
         return true
     end
     if Log then Log.info("[段评] onFanQieParaReview: idx=" .. tostring(idx)) end
-    self:showParaReviewDetail(idx)
+    self:showParaReviewDetail(idx, { box = box })
     return true
 end
 

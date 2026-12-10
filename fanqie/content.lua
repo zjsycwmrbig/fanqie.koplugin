@@ -51,9 +51,9 @@ local Content = {}
 ---   * 没有这个 meta = 旧文件 ⇒ 版本 0，同样走升级；
 ---   * 版本相同 ⇒ 一个字节都不碰（只读前 600 字节判断，不读全文）。
 --- 🔴 改动本文件产出的 HTML 结构 / 内置样式时 **+1**，否则老缓存永远不会更新。
-Content.CHAPTER_FORMAT = 4
+Content.CHAPTER_FORMAT = 5
 
--- 动态段评内联标签样式（与起点插件完全统一：纯白底、未缓存虚框、请求中黑色虚框、已缓存黑色实框）
+-- 动态段评内联标签样式（与起点插件 qidian-kindle 完全一致：inline-block + text-indent:0 + min-width:1.9em + 0.82em）
 -- 同时显式清除任何历史残留 a.para-hit 下滑虚线样式。
 function Content.comment_css_rule(enabled)
     local no_hit = "a.para-hit{color:inherit !important;border:none !important;border-bottom:none !important;text-decoration:none !important;}"
@@ -62,10 +62,16 @@ function Content.comment_css_rule(enabled)
     end
     return "/*FQ_CMT_STYLE*/"
         .. no_hit
-        .. "a.para-comment{display:inline;font-size:0.74em !important;vertical-align:baseline;text-decoration:none;border:1px dashed #666;border-radius:3px;padding:0 4px;margin-left:5px;background:#fff;color:#333;}"
+        .. "a.para-comment{display:inline-block;text-indent:0;min-width:1.9em;text-align:center;font-family:sans-serif;font-size:0.82em;line-height:1.15;vertical-align:0.06em;text-decoration:none;border:1px dashed #777;border-radius:3px;padding:0 3px;margin-left:4px;background:#fff;color:#333;}"
         .. "a.para-comment.loading{border:1px dashed #000;background:#fff;color:#000;}"
-        .. "a.para-comment.cached{border:1px solid #000;background:#fff;color:#000;}"
+        .. "a.para-comment.cached{border:1px solid #222;background:#fff;color:#000;}"
         .. "/*FQ_CMT_END*/"
+end
+
+local function format_comment_count(n)
+    n = tonumber(n) or 0
+    if n > 99 then return "99+" end
+    return tostring(n)
 end
 
 function Content.comment_tag_html(idx, count, state)
@@ -73,13 +79,13 @@ function Content.comment_tag_html(idx, count, state)
     local cls, label
     if state == "loading" then
         cls = "para-comment loading"
-        label = "请求中…"
+        label = "---"
     elseif state == "cached" then
         cls = "para-comment cached"
-        label = string.format("%d评", n)
+        label = format_comment_count(n)
     else
         cls = "para-comment"
-        label = string.format("%d评", n)
+        label = format_comment_count(n)
     end
     return string.format(
         '<a class="%s" role="doc-noteref" href="fanqie-para:#%d">%s</a>',
@@ -483,6 +489,7 @@ function Content.upgrade_chapter_file(path, _want_hit, comment_enabled, settings
         function(idx_s, inner)
             local idx = tonumber(idx_s)
             local n = tonumber((inner or ""):match("(%d+)"))
+            if n == 99 and tostring(inner or ""):find("+", 1, true) then n = 100 end
             if idx and n and n > 0 then
                 local is_cached = settings and book_id and item_id
                     and Content.has_para_comment_cache(settings, book_id, item_id, idx)
