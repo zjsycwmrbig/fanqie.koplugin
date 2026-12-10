@@ -412,6 +412,7 @@ local BodyTap = InputContainer:extend{ on_tap = nil, tap_range = nil }
 function BodyTap:init()
     self.ges_events = { TapBody = { GestureRange:new{ ges = "tap", range = self.tap_range or self.dimen } } }
 end
+function BodyTap:getSize() return self.dimen end
 function BodyTap:onTapBody()
     if self.on_tap then self.on_tap() end
     return true

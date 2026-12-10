@@ -1087,8 +1087,17 @@ function FanQiePlugin:showParaReviewDetail(index, opts)
         if cached then self._para_cache[ident] = cached end
     end
 
+    -- 旧版紧凑缓存缺少 reply_count（v ~= 2）：联网时自动重拉升级一次，离线则照常展示缓存文字
+    local stale_replies = cached and cached._missing_replies == true
+    if stale_replies then
+        local ok_nm, nm = pcall(require, "ui/network/manager")
+        if not (ok_nm and nm and nm.isOnline and nm:isOnline()) then
+            stale_replies = false
+        end
+    end
+
     -- 已缓存且非强制刷新：立即打开侧栏，零网络等待
-    if cached and not force_refresh then
+    if cached and not force_refresh and not stale_replies then
         if html_path then
             Content.update_comment_tag_state(html_path, index, bubble_count, "cached")
         end

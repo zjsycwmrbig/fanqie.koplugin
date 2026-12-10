@@ -1494,16 +1494,25 @@ function Home:refresh()
         body = self:buildShelf(screen.w, body_h)
     end
 
-    local root_col = VerticalGroup:new{ align = "left", header, body }
+    local nav = VerticalGroup:new{ align = "center" }
     if has_pager then
-        root_col[#root_col + 1] = UIKit.pager(self, screen.w, self.pagination or { page = 1, total = 1, go = function() end })
+        nav[#nav + 1] = UIKit.pager(self, screen.w, self.pagination or { page = 1, total = 1, go = function() end })
     end
-    root_col[#root_col + 1] = tab_bar
+    nav[#nav + 1] = tab_bar
 
+    local main_frame = FrameContainer:new{
+        width = screen.w, height = main_h, padding = 0, margin = 0, bordersize = 0,
+        background = Blitbuffer.COLOR_WHITE,
+        VerticalGroup:new{ align = "left", header, body },
+    }
     local root = FrameContainer:new{
         width = screen.w, height = screen.h, padding = 0, margin = 0, bordersize = 0,
         background = Blitbuffer.COLOR_WHITE,
-        root_col,
+        OverlapGroup:new{
+            dimen = screen,
+            main_frame,
+            BottomContainer:new{ dimen = screen, nav },
+        },
     }
 
     local old = self[1]

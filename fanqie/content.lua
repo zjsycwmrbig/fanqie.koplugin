@@ -2168,6 +2168,7 @@ local function unpack_para_record(rec)
         has_more = rec.m == true,
         cursor = tostring(rec.c or ""),
         comments = out,
+        _missing_replies = (rec.v ~= 2),
     }
 end
 
@@ -2192,6 +2193,7 @@ local function pack_para_record(payload)
         items[#items + 1] = row
     end
     local rec = {
+        v = 2,
         n = tonumber(payload.total) or #items,
         items = items,
     }
